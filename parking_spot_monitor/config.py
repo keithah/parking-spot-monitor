@@ -13,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, Valid
 
 from parking_spot_monitor.errors import ConfigError
 
+MAX_CAPTURE_DIMENSION = 7_680
+MAX_CAPTURE_PIXELS = 33_177_600
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -72,10 +75,27 @@ class SpotsConfig(StrictModel):
     right_spot: SpotConfig
 
 
-class StreamProfileConfig(StrictModel):
-    rtsp_url: ResolvedSecret
+def _validate_stream_geometry(width: int, height: int) -> None:
+    if (
+        width > MAX_CAPTURE_DIMENSION
+        or height > MAX_CAPTURE_DIMENSION
+        or width * height > MAX_CAPTURE_PIXELS
+    ):
+        raise ValueError("stream geometry exceeds the 8K resource ceiling")
+
+
+class CaptureGeometryConfig(StrictModel):
     frame_width: int = Field(gt=0)
     frame_height: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def capture_geometry_must_fit_resource_budget(self) -> Self:
+        _validate_stream_geometry(self.frame_width, self.frame_height)
+        return self
+
+
+class StreamProfileConfig(CaptureGeometryConfig):
+    rtsp_url: ResolvedSecret
 
 
 @dataclass(frozen=True)
@@ -86,15 +106,24 @@ class ResolvedStreamProfile:
     frame_height: int
 
 
-class StreamConfig(StrictModel):
+class StreamConfig(CaptureGeometryConfig):
     rtsp_url: ResolvedSecret
-    frame_width: int = Field(gt=0)
-    frame_height: int = Field(gt=0)
+    capture_timeout_seconds: float = Field(default=15, gt=0, allow_inf_nan=False)
     reconnect_seconds: int = Field(default=5, gt=0)
+    reconnect_max_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    reconnect_jitter_ratio: float = Field(default=0.2, ge=0, le=1, allow_inf_nan=False)
     profiles: dict[str, StreamProfileConfig] = Field(default_factory=dict)
     escalation_profile: str | None = None
     escalation_min_confidence: float = Field(default=0.75, ge=0, le=1)
     escalation_verification_seconds: float = Field(default=600, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def reconnect_maximum_must_cover_initial_delay(self) -> Self:
+        if self.reconnect_max_seconds < self.reconnect_seconds:
+            raise ValueError(
+                "stream.reconnect_max_seconds must be greater than or equal to stream.reconnect_seconds"
+            )
+        return self
 
     @model_validator(mode="after")
     def profile_capture_filenames_must_be_unique(self) -> Self:
@@ -143,6 +172,7 @@ class StreamConfig(StrictModel):
 
 class DetectionConfig(StrictModel):
     model: str = Field(min_length=1)
+    openvino_device: str = Field(default="GPU", min_length=1)
     confidence_threshold: float = Field(ge=0, le=1)
     inference_image_size: int | None = Field(default=None, gt=0)
     spot_crop_inference: bool = False
@@ -156,14 +186,34 @@ class DetectionConfig(StrictModel):
     @field_validator("model")
     @classmethod
     def model_must_be_local_without_traversal(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("detection.model must not be empty or whitespace only")
         if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
             raise ValueError("detection.model must be a local model name or mounted file path, not a URL")
         path = PurePosixPath(value)
-        if path.is_absolute():
-            raise ValueError("detection.model must use a relative local model path, not an absolute path")
         if ".." in path.parts:
             raise ValueError("detection.model must not contain path traversal")
         return value
+
+
+def validate_model_path(model: str) -> None:
+    """Fail early for the explicit OpenVINO IR runtime artifact."""
+    path = Path(model)
+    is_explicit = "/" in model or "\\" in model or re.match(r"^[A-Za-z]:", model) is not None
+    if is_explicit and not path.is_file():
+        raise ConfigError(
+            "configured model file does not exist",
+            path=model,
+            phase="model",
+            fields=("detection.model",),
+        )
+    if path.suffix == ".xml" and not path.with_suffix(".bin").is_file():
+        raise ConfigError(
+            "configured OpenVINO IR binary does not exist",
+            path=str(path.with_suffix(".bin")),
+            phase="model",
+            fields=("detection.model",),
+        )
 
 
 class OccupancyConfig(StrictModel):
@@ -179,9 +229,41 @@ class MatrixConfig(StrictModel):
     user_id: str | None = None
     command_prefix: str = Field(default="!parking", min_length=1, max_length=32)
     command_authorized_senders: list[str] = Field(default_factory=list)
+    command_poll_interval_seconds: float = Field(
+        default=60, ge=0, allow_inf_nan=False
+    )
+    command_failure_cooldown_seconds: float = Field(
+        default=60, gt=0, allow_inf_nan=False
+    )
+    command_failure_max_cooldown_seconds: float = Field(
+        default=900, gt=0, allow_inf_nan=False
+    )
+    command_request_timeout_seconds: float = Field(default=2, gt=0, allow_inf_nan=False)
+    command_retry_attempts: int = Field(default=1, gt=0)
     timeout_seconds: float = Field(default=10, gt=0, allow_inf_nan=False)
     retry_attempts: int = Field(default=3, gt=0)
     retry_backoff_seconds: float = Field(default=1, ge=0, allow_inf_nan=False)
+    retry_jitter_ratio: float = Field(default=0.2, ge=0, le=1, allow_inf_nan=False)
+    outbox_retry_interval_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    outbox_retry_max_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
+    unauthorized_reply_cooldown_seconds: float = Field(default=300, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def command_failure_maximum_must_cover_initial_cooldown(self) -> Self:
+        if (
+            self.command_failure_max_cooldown_seconds
+            < self.command_failure_cooldown_seconds
+        ):
+            raise ValueError(
+                "matrix.command_failure_max_cooldown_seconds must be greater than "
+                "or equal to matrix.command_failure_cooldown_seconds"
+            )
+        if self.outbox_retry_max_seconds < self.outbox_retry_interval_seconds:
+            raise ValueError(
+                "matrix.outbox_retry_max_seconds must be greater than or equal to "
+                "matrix.outbox_retry_interval_seconds"
+            )
+        return self
 
 
 WEEKDAYS = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
@@ -252,22 +334,27 @@ class RuntimeConfig(StrictModel):
     log_level: str = "INFO"
     startup_timeout_seconds: int = Field(default=30, gt=0)
     frame_interval_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    occupied_frame_interval_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
     adaptive_polling_enabled: bool = True
     stable_frame_interval_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
     stable_settle_frames: int = Field(default=3, gt=0)
     debug_overlay_interval_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
+    log_summary_interval_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
+    decision_memory_checkpoint_interval_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    decision_memory_checkpoint_max_pending_records: int = Field(default=50, gt=0)
 
     @model_validator(mode="before")
     @classmethod
-    def resolve_omitted_stable_interval(cls, value: Any) -> Any:
-        if not isinstance(value, Mapping) or "stable_frame_interval_seconds" in value:
+    def resolve_omitted_runtime_intervals(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
             return value
         resolved = dict(value)
         try:
             active_interval = float(resolved.get("frame_interval_seconds", 30))
         except (TypeError, ValueError):
             return value
-        resolved["stable_frame_interval_seconds"] = max(60.0, active_interval)
+        resolved.setdefault("occupied_frame_interval_seconds", active_interval)
+        resolved.setdefault("stable_frame_interval_seconds", max(60.0, active_interval))
         return resolved
 
     @model_validator(mode="after")
@@ -309,7 +396,10 @@ class RuntimeSettings(StrictModel):
                 "rtsp_url": self.stream.rtsp_url.sanitized_summary(),
                 "frame_width": self.stream.frame_width,
                 "frame_height": self.stream.frame_height,
+                "capture_timeout_seconds": self.stream.capture_timeout_seconds,
                 "reconnect_seconds": self.stream.reconnect_seconds,
+                "reconnect_max_seconds": self.stream.reconnect_max_seconds,
+                "reconnect_jitter_ratio": self.stream.reconnect_jitter_ratio,
                 "escalation_profile": self.stream.escalation_profile,
                 "escalation_min_confidence": self.stream.escalation_min_confidence,
                 "escalation_verification_seconds": self.stream.escalation_verification_seconds,
@@ -354,9 +444,18 @@ class RuntimeSettings(StrictModel):
                 "user_id": self.matrix.user_id,
                 "command_prefix": self.matrix.command_prefix,
                 "command_authorized_senders_count": len(self.matrix.command_authorized_senders),
+                "command_poll_interval_seconds": self.matrix.command_poll_interval_seconds,
+                "command_failure_cooldown_seconds": self.matrix.command_failure_cooldown_seconds,
+                "command_failure_max_cooldown_seconds": self.matrix.command_failure_max_cooldown_seconds,
+                "command_request_timeout_seconds": self.matrix.command_request_timeout_seconds,
+                "command_retry_attempts": self.matrix.command_retry_attempts,
                 "timeout_seconds": self.matrix.timeout_seconds,
                 "retry_attempts": self.matrix.retry_attempts,
                 "retry_backoff_seconds": self.matrix.retry_backoff_seconds,
+                "retry_jitter_ratio": self.matrix.retry_jitter_ratio,
+                "outbox_retry_interval_seconds": self.matrix.outbox_retry_interval_seconds,
+                "outbox_retry_max_seconds": self.matrix.outbox_retry_max_seconds,
+                "unauthorized_reply_cooldown_seconds": self.matrix.unauthorized_reply_cooldown_seconds,
             },
             "quiet_windows": [window.model_dump() for window in self.quiet_windows],
             "storage": {
@@ -369,10 +468,14 @@ class RuntimeSettings(StrictModel):
                 "log_level": self.runtime.log_level,
                 "startup_timeout_seconds": self.runtime.startup_timeout_seconds,
                 "frame_interval_seconds": self.runtime.frame_interval_seconds,
+                "occupied_frame_interval_seconds": self.runtime.occupied_frame_interval_seconds,
                 "adaptive_polling_enabled": self.runtime.adaptive_polling_enabled,
                 "stable_frame_interval_seconds": self.runtime.stable_frame_interval_seconds,
                 "stable_settle_frames": self.runtime.stable_settle_frames,
                 "debug_overlay_interval_seconds": self.runtime.debug_overlay_interval_seconds,
+                "log_summary_interval_seconds": self.runtime.log_summary_interval_seconds,
+                "decision_memory_checkpoint_interval_seconds": self.runtime.decision_memory_checkpoint_interval_seconds,
+                "decision_memory_checkpoint_max_pending_records": self.runtime.decision_memory_checkpoint_max_pending_records,
             },
         }
 

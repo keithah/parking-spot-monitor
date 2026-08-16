@@ -8,7 +8,7 @@ from typing import Any
 
 from parking_spot_monitor.logging import redact_diagnostic_text
 from parking_spot_monitor.matrix_support import MatrixError, _require_non_empty
-from parking_spot_monitor.matrix_time import DISPLAY_TIMEZONE, display_observed_at, format_12_hour_time, format_observed_at
+from parking_spot_monitor.matrix_time import display_observed_at, format_12_hour_time, format_observed_at
 
 MONITOR_STARTED_EVENT_TYPE = "parking-monitor-started"
 MONITOR_SHUTDOWN_REQUESTED_EVENT_TYPE = "parking-monitor-shutdown-requested"
@@ -216,11 +216,6 @@ def _plural(word: str, count: int) -> str:
     if word == "min":
         return word
     return word if count == 1 else f"{word}s"
-
-
-def _occupied_snapshot_body(*, spot_id: str, observed_at: object) -> str:
-    return f"Raw occupied full-frame snapshot for {redact_diagnostic_text(spot_id)} at {display_observed_at(observed_at)}"
-
 
 
 def owner_vehicle_quiet_window_event_id(event: Mapping[str, Any]) -> str:

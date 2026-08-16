@@ -9,12 +9,19 @@ from pathlib import Path
 from typing import Any
 
 from parking_spot_monitor.logging import redact_diagnostic_text
+from parking_spot_monitor.vehicle_history_correction_cache import _canonical_profile_map, build_correction_replay_state
+from parking_spot_monitor.vehicle_history_correction_compaction import load_complete_correction_state
+from parking_spot_monitor.vehicle_history_correction_io import append_bounded_correction_event, load_correction_events, quarantine_correction_line
+from parking_spot_monitor.vehicle_history_correction_io import correction_ledger_transaction
 from parking_spot_monitor.vehicle_history_models import (
     CORRECTION_ACTION_MERGE_PROFILES,
-    CORRECTION_ACTION_PROFILE_SUMMARY_REQUESTED,
     CORRECTION_ACTION_RENAME_PROFILE,
     CORRECTION_ACTION_WRONG_MATCH,
     MAX_CORRECTION_LINE_BYTES,
+    MAX_CORRECTION_FILE_BYTES,
+    MAX_CORRECTION_COMPACT_BYTES,
+    MAX_CORRECTION_EVENTS,
+    MAX_CORRECTION_INVALID_LINES,
     MAX_CORRECTION_TEXT_LENGTH,
     SCHEMA_VERSION,
     ArchiveSchemaError,
@@ -30,28 +37,56 @@ from parking_spot_monitor.vehicle_history_models import (
     _utc_now,
 )
 from parking_spot_monitor.vehicle_history_profile_utils import _session_with_profile
+from parking_spot_monitor.vehicle_history_correction_validation import validate_correction
+
+_CorrectionValidationRecords = tuple[CorrectionReplayState, Sequence[SessionRecord], Sequence[SessionRecord]]
 
 
 class VehicleHistoryCorrectionMixin:
     def append_correction(self, event: ProfileCorrectionEvent) -> ProfileCorrectionEvent:
+        return self._append_correction(event)
+
+    def _append_correction(
+        self, event: ProfileCorrectionEvent, *, validation_records: _CorrectionValidationRecords | None = None
+    ) -> ProfileCorrectionEvent:
         """Persist a validated correction event without rewriting archive records."""
 
         event = ProfileCorrectionEvent.from_json_dict(event.to_json_dict())
-        self._validate_correction_against_archive(event)
-        line = json.dumps(event.to_json_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
-        if len(line.encode("utf-8")) > MAX_CORRECTION_LINE_BYTES:
-            raise ArchiveSchemaError("correction event exceeds maximum size")
-        self.corrections_dir.mkdir(parents=True, exist_ok=True)
         try:
-            with self.corrections_path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
+            with correction_ledger_transaction(self.corrections_path):
+                complete_state = load_complete_correction_state(self)
+                if validation_records is None:
+                    validation_records = (
+                        complete_state,
+                        self.load_active_sessions(),
+                        self.list_closed_sessions(),
+                    )
+                else:
+                    _state, active_records, closed_records = validation_records
+                    validation_records = (complete_state, active_records, closed_records)
+                self._validate_correction_against_archive(event, records=validation_records)
+                line = json.dumps(event.to_json_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+                if len(line.encode("utf-8")) > MAX_CORRECTION_LINE_BYTES:
+                    raise ArchiveSchemaError("correction event exceeds maximum size")
+                compacted = append_bounded_correction_event(
+                    self.corrections_path,
+                    line,
+                    current_count=complete_state.valid_count,
+                    max_events=MAX_CORRECTION_EVENTS,
+                    max_file_bytes=MAX_CORRECTION_FILE_BYTES,
+                    compact_at_bytes=MAX_CORRECTION_COMPACT_BYTES,
+                    load_events=self._load_correction_replay,
+                    record_failure=self._record_failure,
+                )
+                if compacted:
+                    self._bump_correction_revision()
+        except ArchiveWriteError:
+            raise
         except OSError as exc:
             self._record_failure(phase="correction-append", path_name=self.corrections_path.name, error=exc)
             raise ArchiveWriteError(_safe_error_message(exc)) from exc
         self._bump_revision()
+        self._bump_correction_revision()
         self._log(
             "info",
             "vehicle-profile-correction-appended",
@@ -135,61 +170,61 @@ class VehicleHistoryCorrectionMixin:
 
     def load_corrections(self) -> list[ProfileCorrectionEvent]:
         self.corrections_dir.mkdir(parents=True, exist_ok=True)
-        if not self.corrections_path.exists():
-            return []
-        corrections: list[ProfileCorrectionEvent] = []
-        try:
-            with self.corrections_path.open("rb") as handle:
-                for line_number, raw_line in enumerate(handle, start=1):
-                    if len(raw_line) > MAX_CORRECTION_LINE_BYTES:
-                        self._quarantine_correction_line(line_number=line_number, reason="line-too-large")
-                        continue
-                    try:
-                        text = raw_line.decode("utf-8")
-                        if not text.strip():
-                            continue
-                        payload = json.loads(text)
-                        corrections.append(ProfileCorrectionEvent.from_json_dict(payload))
-                    except (UnicodeDecodeError, json.JSONDecodeError, ArchiveSchemaError, ValueError) as exc:
-                        self._quarantine_correction_line(line_number=line_number, reason=type(exc).__name__)
-        except OSError as exc:
-            self._record_failure(phase="correction-load", path_name=self.corrections_path.name, error=exc)
-            return corrections
-        return corrections
+        return list(self._load_correction_replay().events)
+
+    def correction_event_seen(self, event_id: str) -> bool:
+        return event_id in self.correction_replay_state().matrix_event_ids
+
+    def _load_correction_replay(self):
+        return load_correction_events(
+            self.corrections_path,
+            max_line_bytes=MAX_CORRECTION_LINE_BYTES,
+            max_file_bytes=MAX_CORRECTION_FILE_BYTES,
+            max_events=MAX_CORRECTION_EVENTS,
+            max_invalid_lines=MAX_CORRECTION_INVALID_LINES,
+            quarantine_path=self.corrections_quarantine_path,
+            quarantine_line=self._quarantine_correction_line,
+            record_failure=self._record_failure,
+        )
 
     def correction_replay_state(self) -> CorrectionReplayState:
-        labels: dict[str, str] = {}
-        merges: dict[str, str] = {}
-        wrong_matches: set[str] = set()
-        valid_count = 0
-        last_action: str | None = None
-        last_created_at: str | None = None
-        for event in self.load_corrections():
-            valid_count += 1
-            last_action = event.action
-            last_created_at = event.created_at
-            if event.action == CORRECTION_ACTION_RENAME_PROFILE and event.profile_id is not None and event.label is not None:
-                labels[self.resolve_profile_id(event.profile_id, merges=merges)] = event.label
-            elif event.action == CORRECTION_ACTION_MERGE_PROFILES and event.source_profile_id is not None and event.target_profile_id is not None:
-                merges[event.source_profile_id] = self.resolve_profile_id(event.target_profile_id, merges=merges)
-            elif event.action == CORRECTION_ACTION_WRONG_MATCH and event.session_id is not None:
-                wrong_matches.add(event.session_id)
-        return CorrectionReplayState(
-            labels=labels,
-            merges=merges,
-            wrong_match_session_ids=frozenset(wrong_matches),
-            valid_count=valid_count,
-            invalid_count=self._correction_quarantine_count(),
-            quarantine_count=self._correction_quarantine_count(),
-            last_action=last_action,
-            last_created_at=last_created_at,
+        cached, before = self._correction_replay_cache.lookup(
+            revision=self.correction_revision(),
+            corrections_path=self.corrections_path,
+            quarantine_path=self.corrections_quarantine_path,
         )
+        if cached is not None:
+            return cached
+        loaded = self._load_correction_replay()
+        after_load = self._correction_replay_cache.snapshot(
+            revision=self.correction_revision(),
+            corrections_path=self.corrections_path,
+            quarantine_path=self.corrections_quarantine_path,
+        )
+        after_count = self._correction_replay_cache.snapshot(
+            revision=self.correction_revision(),
+            corrections_path=self.corrections_path,
+            quarantine_path=self.corrections_quarantine_path,
+        )
+        state = build_correction_replay_state(loaded.events, quarantine_count=loaded.quarantine_count)
+        self._correction_replay_cache.store_if_stable(
+            before=before,
+            after_load=after_load,
+            after_count=after_count,
+            quarantine_writes=loaded.quarantine_writes,
+            safe=loaded.succeeded,
+            value=state,
+        )
+        return state
 
     def resolve_profile_id(self, profile_id: str | None, *, merges: Mapping[str, str] | None = None) -> str | None:
         normalized = _optional_profile_id(profile_id, "profile_id")
         if normalized is None:
             return None
-        mapping = merges if merges is not None else self.correction_replay_state().merges
+        if merges is None:
+            state = self.correction_replay_state()
+            return state.canonical_profile_ids.get(normalized, normalized)
+        mapping = merges
         seen: set[str] = set()
         current = normalized
         while current in mapping:
@@ -228,18 +263,21 @@ class VehicleHistoryCorrectionMixin:
         closed_session_count, closed_excluded = _profile_session_counts(closed, profile_id=canonical, wrong_matches=state.wrong_match_session_ids)
         active_session_count, active_excluded = _profile_session_counts(active, profile_id=canonical, wrong_matches=state.wrong_match_session_ids)
         excluded_count = closed_excluded + active_excluded
-        estimate = self.estimate_for_profile(canonical)
-        self.append_correction(
-            ProfileCorrectionEvent(
-                schema_version=SCHEMA_VERSION,
-                correction_id=_correction_id(CORRECTION_ACTION_PROFILE_SUMMARY_REQUESTED),
-                action=CORRECTION_ACTION_PROFILE_SUMMARY_REQUESTED,
-                created_at=_utc_now(),
-                matrix_event_id=_optional_bounded_string(matrix_event_id, "matrix_event_id", max_length=160),
-                matrix_sender=_optional_bounded_string(matrix_sender, "matrix_sender", max_length=160),
-                matrix_room_id=_optional_bounded_string(matrix_room_id, "matrix_room_id", max_length=160),
-                profile_id=canonical,
-            )
+        estimate = self._estimate_for_profile_records(
+            canonical,
+            self._effective_sessions(closed, state=state),
+            state=state,
+            min_samples=2,
+            min_profile_confidence=0.76,
+        )
+        self._log(
+            "info",
+            "vehicle-profile-summary-requested",
+            phase="profile-summary",
+            profile_id=canonical,
+            matrix_event_id=_optional_bounded_string(matrix_event_id, "matrix_event_id", max_length=160),
+            matrix_sender=_optional_bounded_string(matrix_sender, "matrix_sender", max_length=160),
+            matrix_room_id=_optional_bounded_string(matrix_room_id, "matrix_room_id", max_length=160),
         )
         return {
             "profile_id": canonical,
@@ -299,46 +337,22 @@ class VehicleHistoryCorrectionMixin:
         exclude_wrong_matches: bool = True,
     ) -> list[SessionRecord]:
         state = state if state is not None else self.correction_replay_state()
+        canonical_profile_ids = state.canonical_profile_ids or _canonical_profile_map(state.merges)
         effective: list[SessionRecord] = []
         for record in records:
             if exclude_wrong_matches and record.session_id in state.wrong_match_session_ids:
                 continue
-            canonical = self.resolve_profile_id(record.profile_id, merges=state.merges)
+            canonical = canonical_profile_ids.get(record.profile_id, record.profile_id) if record.profile_id is not None else None
             if canonical is None or canonical == record.profile_id:
                 effective.append(record)
             else:
                 effective.append(_session_with_profile(record, profile_id=canonical, confidence=record.profile_confidence or 0.0))
         return effective
 
-    def _validate_correction_against_archive(self, event: ProfileCorrectionEvent) -> None:
-        state = self.correction_replay_state()
-        active_records, closed_records, active_profiles = self.load_active_sessions(), self.list_closed_sessions(), self.load_active_profiles()
-        session_by_id = {record.session_id: record for record in chain(active_records, closed_records)}
-        profile_ids = self._known_profile_ids(state=state, active_records=active_records, closed_records=closed_records, active_profiles=active_profiles)
-        if event.action == CORRECTION_ACTION_RENAME_PROFILE:
-            profile_id = _required_correction_field(event.profile_id, "profile_id")
-            if self.resolve_profile_id(profile_id, merges=state.merges) not in profile_ids:
-                raise ArchiveSchemaError("unknown profile_id")
-        elif event.action == CORRECTION_ACTION_MERGE_PROFILES:
-            source_profile_id = _required_correction_field(event.source_profile_id, "source_profile_id")
-            target_profile_id = _required_correction_field(event.target_profile_id, "target_profile_id")
-            source = self.resolve_profile_id(source_profile_id, merges=state.merges)
-            target = self.resolve_profile_id(target_profile_id, merges=state.merges)
-            if source not in profile_ids or target not in profile_ids:
-                raise ArchiveSchemaError("unknown profile_id")
-            if source == target:
-                raise ArchiveSchemaError("profile merge cycle detected")
-        elif event.action == CORRECTION_ACTION_WRONG_MATCH:
-            session_id = _required_correction_field(event.session_id, "session_id")
-            session = session_by_id.get(session_id)
-            if session is None:
-                raise ArchiveSchemaError("unknown session_id")
-            if event.profile_id is not None and self.resolve_profile_id(session.profile_id, merges=state.merges) != self.resolve_profile_id(event.profile_id, merges=state.merges):
-                raise ArchiveSchemaError("wrong_match profile_id does not match session profile")
-        elif event.action == CORRECTION_ACTION_PROFILE_SUMMARY_REQUESTED:
-            profile_id = _required_correction_field(event.profile_id, "profile_id")
-            if self.resolve_profile_id(profile_id, merges=state.merges) not in profile_ids:
-                raise ArchiveSchemaError("unknown profile_id")
+    def _validate_correction_against_archive(
+        self, event: ProfileCorrectionEvent, *, records: _CorrectionValidationRecords | None = None
+    ) -> None:
+        validate_correction(self, event, records)
 
     def _known_profile_ids(self, *, state: CorrectionReplayState | None = None, active_records: Sequence[SessionRecord] | None = None, closed_records: Sequence[SessionRecord] | None = None, active_profiles: Sequence[Any] | None = None) -> set[str]:
         state = state if state is not None else self.correction_replay_state()
@@ -352,51 +366,30 @@ class VehicleHistoryCorrectionMixin:
                 profile_ids.add(resolved)
         return {profile_id for profile_id in profile_ids if profile_id is not None}
 
-    def _quarantine_correction_line(self, *, line_number: int, reason: str) -> None:
+    def _quarantine_correction_line(
+        self,
+        *,
+        line_number: int,
+        reason: str,
+        known_keys: set[tuple[int, str]] | None = None,
+    ):
         self.corrections_dir.mkdir(parents=True, exist_ok=True)
         safe_reason = redact_diagnostic_text(reason)
-        if self._correction_line_already_quarantined(line_number=line_number, reason=safe_reason):
-            return
-        entry = {"line_number": line_number, "reason": safe_reason, "quarantined_at": _utc_now()}
-        try:
-            with self.corrections_quarantine_path.open("a", encoding="utf-8") as handle:
-                json.dump(entry, handle, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                handle.write("\n")
-        except OSError as exc:
-            self._record_failure(phase="correction-quarantine", path_name=self.corrections_quarantine_path.name, error=exc)
+        outcome = quarantine_correction_line(
+            self.corrections_quarantine_path,
+            line_number=line_number,
+            reason=safe_reason,
+            quarantined_at=_utc_now(),
+            record_failure=self._record_failure,
+            bump_revision=self._bump_correction_quarantine_revisions,
+            known_keys=known_keys,
+        )
         self._log("warning", "vehicle-profile-correction-quarantined", phase="correction-load", line_number=line_number, reason=reason)
+        return outcome
 
-    def _correction_line_already_quarantined(self, *, line_number: int, reason: str) -> bool:
-        if not self.corrections_quarantine_path.exists():
-            return False
-        try:
-            with self.corrections_quarantine_path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(entry, Mapping) and entry.get("line_number") == line_number and entry.get("reason") == reason:
-                        return True
-        except OSError as exc:
-            self._record_failure(phase="correction-quarantine-read", path_name=self.corrections_quarantine_path.name, error=exc)
-        return False
-
-    def _correction_quarantine_count(self) -> int:
-        if not self.corrections_quarantine_path.exists():
-            return 0
-        try:
-            with self.corrections_quarantine_path.open("r", encoding="utf-8") as handle:
-                return sum(1 for _ in handle)
-        except OSError as exc:
-            self._record_failure(phase="correction-quarantine-count", path_name=self.corrections_quarantine_path.name, error=exc)
-            return 0
-
-
-def _required_correction_field(value: str | None, field_name: str) -> str:
-    if value is None:
-        raise ArchiveSchemaError(f"correction missing {field_name}")
-    return value
+    def _bump_correction_quarantine_revisions(self) -> None:
+        self._bump_revision()
+        self._bump_correction_revision()
 
 
 def _profile_session_counts(records: Sequence[SessionRecord], *, profile_id: str, wrong_matches: set[str] | frozenset[str]) -> tuple[int, int]:

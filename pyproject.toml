@@ -9,14 +9,10 @@ dependencies = [
     "Pillow>=10",
     "pydantic>=2",
     "PyYAML>=6",
+    "openvino==2025.0.0",
 ]
 
 [project.optional-dependencies]
-detector = [
-    "torch==2.7.1+cpu",
-    "torchvision==0.22.1+cpu",
-    "ultralytics==8.4.60",
-]
 dev = [
     "pytest>=8",
 ]

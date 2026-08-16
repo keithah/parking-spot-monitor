@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
@@ -13,7 +15,12 @@ from parking_spot_monitor.matrix_command_catalog import (
     parse_applied_matrix_command,
     parse_matrix_command,
 )
-from parking_spot_monitor.matrix_command_runtime import MatrixCommandArchive, MatrixCommandRuntime, MatrixFeedbackLabeler
+from parking_spot_monitor.matrix_command_runtime import (
+    MatrixCommandArchive,
+    MatrixCommandRuntime,
+    MatrixFeedbackLabeler,
+    WhoSnapshotProvider,
+)
 from parking_spot_monitor.matrix_models import (
     MatrixCommand,
     MatrixCommandParseError,
@@ -26,6 +33,37 @@ from parking_spot_monitor.matrix_snapshots import JPEG_MIMETYPE, MatrixSnapshot,
 from parking_spot_monitor.matrix_support import _require_non_empty, _sanitize_diagnostics
 
 _CockpitProvider: TypeAlias = Callable[..., str | MatrixCommandResponse]
+
+
+class SenderReplyLimiter:
+    def __init__(
+        self,
+        *,
+        cooldown_seconds: float = 300,
+        monotonic: Callable[[], float] = time.monotonic,
+        max_senders: int = 256,
+    ) -> None:
+        self.cooldown_seconds = max(0.0, cooldown_seconds)
+        self._monotonic = monotonic
+        self._max_senders = max(1, max_senders)
+        self._last_replies: OrderedDict[str, float] = OrderedDict()
+
+    @property
+    def sender_count(self) -> int:
+        return len(self._last_replies)
+
+    def admit(self, sender: str) -> bool:
+        if self.cooldown_seconds == 0:
+            return True
+        now = self._monotonic()
+        last_reply = self._last_replies.get(sender)
+        if last_reply is not None and now - last_reply < self.cooldown_seconds:
+            return False
+        self._last_replies[sender] = now
+        self._last_replies.move_to_end(sender)
+        while len(self._last_replies) > self._max_senders:
+            self._last_replies.popitem(last=False)
+        return True
 
 
 class MatrixCommandServiceArchive(MatrixCommandArchive, Protocol):
@@ -43,15 +81,17 @@ class MatrixCommandService:
         archive: MatrixCommandServiceArchive,
         room_id: str,
         authorized_senders: list[str] | tuple[str, ...],
+        who_snapshot_provider: WhoSnapshotProvider,
         command_prefix: str = "!parking",
         bot_user_id: str | None = None,
         logger: StructuredLogger | None = None,
         sync_timeout_ms: int = 0,
         sync_limit: int = 20,
         cockpit_provider: _CockpitProvider | None = None,
-        who_snapshot_provider: Callable[[str], str | MatrixCommandResponse] | None = None,
         cockpit_context: MatrixOperatorCockpitContext | None = None,
         feedback_labeler: MatrixFeedbackLabeler | None = None,
+        unauthorized_reply_cooldown_seconds: float = 300,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.client = client
         self.archive = archive
@@ -66,19 +106,50 @@ class MatrixCommandService:
         self.who_snapshot_provider = who_snapshot_provider
         self.cockpit_context = cockpit_context
         self.feedback_labeler = feedback_labeler
+        self.unauthorized_reply_cooldown_seconds = max(0.0, unauthorized_reply_cooldown_seconds)
+        self._unauthorized_reply_limiter = SenderReplyLimiter(
+            cooldown_seconds=self.unauthorized_reply_cooldown_seconds,
+            monotonic=monotonic,
+            max_senders=256,
+        )
 
     def close(self) -> None:
         close = getattr(self.client, "close", None)
         if callable(close):
             close()
 
+    def cancel_pending(self) -> None:
+        cancel = getattr(self.client, "cancel_pending", None)
+        if callable(cancel):
+            cancel()
+
     def poll_once(self) -> MatrixCommandPollResult:
+        return self.apply_sync_result(self.fetch_once())
+
+    def fetch_once(self) -> MatrixSyncResult:
+        """Read the cursor and fetch once without applying operator mutations."""
         cursor = self.archive.read_matrix_cursor()
         since = cursor.get("next_batch") if isinstance(cursor, Mapping) else None
-        result = self.client.sync(room_id=self.room_id, since=since, timeout_ms=self.sync_timeout_ms, limit=self.sync_limit)
+        return self.client.sync(
+            room_id=self.room_id,
+            since=since,
+            timeout_ms=self.sync_timeout_ms,
+            limit=self.sync_limit,
+        )
+
+    def apply_sync_result(self, result: MatrixSyncResult) -> MatrixCommandPollResult:
+        """Apply a fetched result on the caller's capture thread."""
+        cursor = self.archive.read_matrix_cursor()
+        since = cursor.get("next_batch") if isinstance(cursor, Mapping) else None
         if not since:
             self.archive.write_matrix_cursor({"next_batch": result.next_batch})
-            self._log("info", "matrix-command-sync", phase="bootstrap", next_batch_present=True, processed_count=0, ignored_count=len(result.events))
+            self._log_sync_result(
+                phase="bootstrap",
+                processed_count=0,
+                ignored_count=len(result.events),
+                error_count=None,
+                transition=True,
+            )
             return MatrixCommandPollResult(next_batch=result.next_batch, processed_count=0, ignored_count=len(result.events), error_count=0, bootstrapped=True)
 
         processed_count = 0
@@ -93,11 +164,8 @@ class MatrixCommandService:
             else:
                 ignored_count += 1
         self.archive.write_matrix_cursor({"next_batch": result.next_batch})
-        self._log(
-            "info",
-            "matrix-command-sync",
+        self._log_sync_result(
             phase="apply",
-            next_batch_present=True,
             processed_count=processed_count,
             ignored_count=ignored_count,
             error_count=error_count,
@@ -108,6 +176,27 @@ class MatrixCommandService:
             ignored_count=ignored_count,
             error_count=error_count,
         )
+
+    def _log_sync_result(
+        self,
+        *,
+        phase: str,
+        processed_count: int,
+        ignored_count: int,
+        error_count: int | None,
+        transition: bool = False,
+    ) -> None:
+        counts = (processed_count, ignored_count, error_count or 0)
+        level = "info" if transition or any(count > 0 for count in counts) else "debug"
+        fields = {
+            "phase": phase,
+            "next_batch_present": True,
+            "processed_count": processed_count,
+            "ignored_count": ignored_count,
+        }
+        if error_count is not None:
+            fields["error_count"] = error_count
+        self._log(level, "matrix-command-sync", **fields)
 
     def _handle_event(self, event: MatrixTextEvent) -> str:
         context = {"phase": "command", "sender": event.sender, "event_id": event.event_id, "room_id": event.room_id}
@@ -120,8 +209,9 @@ class MatrixCommandService:
         if not event.body.strip().startswith(self.command_prefix):
             return "ignored"
         if event.sender not in self.authorized_senders:
-            self._log("warning", "matrix-command-denied", reason="unauthorized-sender", **context)
-            self._send_reply(event, "Command rejected: sender is not authorized.")
+            if self._unauthorized_reply_limiter.admit(event.sender):
+                self._log("warning", "matrix-command-denied", reason="unauthorized-sender", **context)
+                self._send_reply(event, "Command rejected: sender is not authorized.")
             return "error"
         try:
             command = parse_applied_matrix_command(event.body, command_prefix=self.command_prefix)

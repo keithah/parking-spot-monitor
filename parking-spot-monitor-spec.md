@@ -1,5 +1,11 @@
 # Parking Spot Monitor Script Spec
 
+> **Current deployment note (2026-08-15):** The production monitor loads an
+> approved, mounted OpenVINO IR XML/BIN pair directly and requests the Intel
+> GPU. The historical Ultralytics/Torch references below describe the original
+> design and are retained as context only; deployment requirements are defined
+> by [`README.md`](README.md) and [`docs/deployment.md`](docs/deployment.md).
+
 ## Goal
 
 Build a small local Docker service that watches a UniFi Protect RTSP stream, monitors two specific street-parking spots, and posts to Matrix when either spot changes from occupied to empty.
@@ -414,12 +420,14 @@ parking-spot-monitor/
       outbox.py
       matrix_outbox_delivery.py
   tests/
-    test_config.py
+    test_config_*.py
     test_docker_contract.py
     test_detection.py
-    test_matrix.py
-    test_matrix_outbox_delivery.py
-    test_startup.py
+    test_matrix_*.py
+    test_operator_feedback_*.py
+    test_outbox_persistence_*.py
+    test_startup_*.py
+    test_vehicle_history_*.py
   README.md
   docs/outbox.md
 ```

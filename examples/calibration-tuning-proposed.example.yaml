@@ -29,7 +29,8 @@ spots:
       - [960, 250]
 
 detection:
-  model: yolov8n.pt
+  model: /models/yolov8n_openvino_model/yolov8n.xml
+  openvino_device: intel:gpu
   confidence_threshold: 0.4
   min_bbox_area_px: 1200
   min_polygon_overlap_ratio: 0.2

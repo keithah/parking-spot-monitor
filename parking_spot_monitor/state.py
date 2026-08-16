@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from parking_monitor.outbox_models import JsonValue, sanitize_mapping
 from parking_spot_monitor.logging import StructuredLogger, redact_diagnostic_text
+from parking_spot_monitor.matrix_alerts import OCCUPIED_SPOT_EVENT_TYPE, occupied_spot_event_id
 from parking_spot_monitor.occupancy import OccupancyStatus, SpotOccupancyState
 
 SCHEMA_VERSION = 1
@@ -22,6 +24,18 @@ class StateSchemaError(ValueError):
 
 
 @dataclass(frozen=True)
+class PendingOccupiedAlert:
+    """Durable intent for one confirmed occupied transition."""
+
+    spot_id: str
+    event_id: str
+    payload: dict[str, JsonValue]
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {"event_id": self.event_id, "payload": self.payload}
+
+
+@dataclass(frozen=True)
 class RuntimeState:
     """Minimal restart-safe runtime markers persisted under the data directory."""
 
@@ -29,19 +43,26 @@ class RuntimeState:
     active_quiet_window_ids: frozenset[str] = field(default_factory=frozenset)
     quiet_window_notice_ids: frozenset[str] = field(default_factory=frozenset)
     owner_quiet_window_alert_ids: frozenset[str] = field(default_factory=frozenset)
+    pending_occupied_alerts: dict[str, PendingOccupiedAlert] = field(default_factory=dict)
 
     @classmethod
     def default(cls, spot_ids: Iterable[str]) -> RuntimeState:
         return cls(state_by_spot={spot_id: SpotOccupancyState() for spot_id in spot_ids})
 
     def to_json_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema_version": SCHEMA_VERSION,
             "spots": {spot_id: _spot_state_to_json(state) for spot_id, state in self.state_by_spot.items()},
             "active_quiet_window_ids": sorted(self.active_quiet_window_ids),
             "quiet_window_notice_ids": sorted(self.quiet_window_notice_ids),
             "owner_quiet_window_alert_ids": sorted(self.owner_quiet_window_alert_ids),
         }
+        if self.pending_occupied_alerts:
+            payload["pending_occupied_alerts"] = {
+                spot_id: pending.to_json_dict()
+                for spot_id, pending in sorted(self.pending_occupied_alerts.items())
+            }
+        return payload
 
 
 def load_runtime_state(path: str | os.PathLike[str], spot_ids: Iterable[str], logger: StructuredLogger | None = None) -> RuntimeState:
@@ -153,7 +174,44 @@ def _state_from_json(payload: Any, configured_spot_ids: list[str]) -> RuntimeSta
         active_quiet_window_ids=frozenset(_string_list(payload.get("active_quiet_window_ids"), "active_quiet_window_ids")),
         quiet_window_notice_ids=frozenset(_string_list(payload.get("quiet_window_notice_ids"), "quiet_window_notice_ids")),
         owner_quiet_window_alert_ids=frozenset(_string_list(payload.get("owner_quiet_window_alert_ids"), "owner_quiet_window_alert_ids")),
+        pending_occupied_alerts=_pending_occupied_alerts(payload.get("pending_occupied_alerts")),
     )
+
+
+def _pending_occupied_alerts(value: Any) -> dict[str, PendingOccupiedAlert]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise StateSchemaError("pending_occupied_alerts must be an object")
+    if len(value) > MAX_STATE_LIST_ITEMS:
+        raise StateSchemaError("pending_occupied_alerts exceeds maximum item count")
+    pending_by_spot: dict[str, PendingOccupiedAlert] = {}
+    for spot_id, raw_pending in value.items():
+        if not isinstance(spot_id, str) or not spot_id or not isinstance(raw_pending, dict):
+            raise StateSchemaError("pending occupied alert entries must be keyed by spot ID")
+        event_id = raw_pending.get("event_id")
+        raw_payload = raw_pending.get("payload")
+        if not isinstance(event_id, str) or not event_id or not isinstance(raw_payload, dict):
+            raise StateSchemaError(f"pending occupied alert for {spot_id} is malformed")
+        try:
+            payload = sanitize_mapping(raw_payload, path="pending_occupied_alerts.payload")
+            json.dumps(payload, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise StateSchemaError(f"pending occupied alert for {spot_id} is unsafe") from exc
+        if (
+            payload.get("event_type") != OCCUPIED_SPOT_EVENT_TYPE
+            or payload.get("spot_id") != spot_id
+            or payload.get("event_id") != event_id
+        ):
+            raise StateSchemaError(f"pending occupied alert for {spot_id} has inconsistent identity")
+        try:
+            derived_event_id = occupied_spot_event_id(payload)
+        except Exception as exc:
+            raise StateSchemaError(f"pending occupied alert for {spot_id} has invalid identity") from exc
+        if derived_event_id != event_id:
+            raise StateSchemaError(f"pending occupied alert for {spot_id} has inconsistent event ID")
+        pending_by_spot[spot_id] = PendingOccupiedAlert(spot_id, event_id, payload)
+    return pending_by_spot
 
 
 def _spot_state_from_json(spot_id: str, payload: Any) -> SpotOccupancyState:

@@ -5,12 +5,14 @@ from pathlib import Path
 from typing import Any
 
 from parking_spot_monitor.detection import DetectionFilterResult
+from parking_spot_monitor.decision_memory_store import DecisionMemoryStore
 from parking_spot_monitor.logging import StructuredLogger
 from parking_spot_monitor.operator_decision_memory import (
     DecisionMemoryRecord,
     append_decision_memory_record,
     make_decision_memory_record,
 )
+from parking_spot_monitor.runtime_detection_support import _candidate_summary
 from parking_spot_monitor.state import RuntimeState
 
 
@@ -21,7 +23,6 @@ def build_detection_memory_records(
     mode: str,
     iteration: int | None,
 ) -> list[DecisionMemoryRecord]:
-    from parking_spot_monitor.runtime_detection import _candidate_summary
     from parking_spot_monitor.runtime_presence import _best_rejected_detection
 
     records: list[DecisionMemoryRecord] = []
@@ -104,13 +105,26 @@ def build_runtime_state_memory_records(
         ))
     return records
 
+
+def split_runtime_state_memory_records(
+    records: Sequence[DecisionMemoryRecord],
+) -> tuple[list[DecisionMemoryRecord], list[DecisionMemoryRecord]]:
+    routine: list[DecisionMemoryRecord] = []
+    immediate: list[DecisionMemoryRecord] = []
+    for record in records:
+        details = record.details or {}
+        destination = immediate if details.get("previous_status") != details.get("new_status") else routine
+        destination.append(record)
+    return routine, immediate
+
+
 def _append_lab_outcome_memory(
-    path: Path,
+    target: Path | DecisionMemoryStore,
     status_payload: Mapping[str, Any],
     *,
     data_dir: Path,
     logger: StructuredLogger,
-) -> None:
+) -> bool:
     job_id = status_payload.get("job_id")
     kind = status_payload.get("kind")
     status = status_payload.get("status")
@@ -142,8 +156,8 @@ def _append_lab_outcome_memory(
         details["redaction"] = summary_payload.get("redaction")
     if summary_payload.get("missing_inputs") is not None:
         details["missing_inputs"] = summary_payload.get("missing_inputs")
-    _append_decision_memory(
-        path,
+    persisted = _append_decision_memory(
+        target,
         "lab_outcome",
         spot_id=None,
         observed_at=status_payload.get("updated_at"),
@@ -151,6 +165,8 @@ def _append_lab_outcome_memory(
         details={key: value for key, value in details.items() if value is not None},
         logger=logger,
     )
+    if not persisted:
+        return False
     logger.info(
         "detection-lab-outcome-recorded",
         phase="detection-lab",
@@ -159,9 +175,11 @@ def _append_lab_outcome_memory(
         status=status,
         lab_dir=str(data_dir / "detection-lab"),
     )
+    return True
+
 
 def _append_decision_memory(
-    path: Path,
+    target: Path | DecisionMemoryStore,
     kind: str,
     *,
     spot_id: str | None,
@@ -169,12 +187,18 @@ def _append_decision_memory(
     summary: str,
     details: Mapping[str, Any],
     logger: StructuredLogger,
-) -> None:
-    append_decision_memory_record(
-        path,
-        make_decision_memory_record(kind, observed_at=observed_at, spot_id=spot_id, summary=summary, details=details),
-        logger=logger,
+) -> bool:
+    record = make_decision_memory_record(
+        kind,
+        observed_at=observed_at,
+        spot_id=spot_id,
+        summary=summary,
+        details=details,
     )
+    if isinstance(target, DecisionMemoryStore):
+        return target.append(record, durability="immediate")
+    return append_decision_memory_record(target, record, logger=logger)
+
 
 def _rejection_reason_counts(rejections: Sequence[Any]) -> dict[str, int]:
     counts: dict[str, int] = {}
@@ -182,6 +206,7 @@ def _rejection_reason_counts(rejections: Sequence[Any]) -> dict[str, int]:
         reason = str(getattr(rejected, "reason", "unknown"))
         counts[reason] = counts.get(reason, 0) + 1
     return counts
+
 
 def _rejected_summary(rejected: Any) -> dict[str, Any]:
     return {

@@ -5,13 +5,19 @@ import re
 import secrets
 import tempfile
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from parking_spot_monitor.logging import StructuredLogger, redact_diagnostic_text, redact_diagnostic_value
+from parking_spot_monitor.diagnostic_bounding import take_bounded
+from parking_spot_monitor.logging import (
+    StructuredLogger,
+    is_secret_diagnostic_value,
+    redact_diagnostic_text,
+    redact_diagnostic_value,
+)
 
 LabJobKind = Literal["replay", "tuning"]
 LabJobStatus = Literal["queued", "running", "succeeded", "failed", "blocked"]
@@ -86,7 +92,13 @@ class DetectionLabManager:
         self.max_jobs = max(1, int(max_jobs))
         self.logger = logger
         self.outcome_recorder = outcome_recorder
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._active_job_id: str | None = None
+
+    @property
+    def active_job_id(self) -> str | None:
+        with self._lock:
+            return self._active_job_id
 
     def start_replay(self) -> DetectionLabJob:
         return self.start_job("replay")
@@ -121,9 +133,21 @@ class DetectionLabManager:
             return job
 
         job = self._create_job(safe_kind)
-        self._write_status(job, status="queued", phase="queued", summary={"inputs": sorted(inputs)})
-        thread = threading.Thread(target=self._run_job, args=(job, runner), name=f"detection-lab-{job.job_id}", daemon=True)
-        thread.start()
+        if not self._admit(job):
+            self._write_status(
+                job,
+                status="blocked",
+                phase="admission",
+                error={"code": "lab_busy", "message": "Another detection lab job is already active"},
+            )
+            return job
+        try:
+            self._write_status(job, status="queued", phase="queued", summary={"inputs": sorted(inputs)})
+            thread = threading.Thread(target=self._run_job, args=(job, runner), name=f"detection-lab-{job.job_id}", daemon=True)
+            thread.start()
+        except Exception:
+            self._release(job)
+            raise
         self._log("info", "detection-lab-job-started", job_id=job.job_id, kind=safe_kind)
         return job
 
@@ -138,40 +162,74 @@ class DetectionLabManager:
             raise DetectionLabError("status_unreadable", f"Detection lab status is unreadable: {type(exc).__name__}") from exc
         return _sanitize_status(payload)
 
-    def retain_recent_jobs(self) -> list[Path]:
-        self.jobs_root.mkdir(parents=True, exist_ok=True)
-        job_dirs = sorted((path for path in self.jobs_root.iterdir() if path.is_dir()), key=lambda path: path.stat().st_mtime, reverse=True)
-        removed: list[Path] = []
-        for job_dir in job_dirs[self.max_jobs :]:
-            if not _JOB_ID_RE.match(job_dir.name):
-                continue
-            _remove_tree(job_dir)
-            removed.append(job_dir)
-        return removed
+    def retain_recent_jobs(self, *, protected_job_id: str | None = None) -> list[Path]:
+        with self._lock:
+            self.jobs_root.mkdir(parents=True, exist_ok=True)
+            protected_ids = {
+                job_id
+                for job_id in (self._active_job_id, protected_job_id)
+                if job_id is not None
+            }
+            job_dirs = sorted(
+                (
+                    path
+                    for path in self.jobs_root.iterdir()
+                    if path.is_dir() and path.name not in protected_ids
+                ),
+                key=_job_recency_key,
+                reverse=True,
+            )
+            protected_count = int(
+                protected_job_id is not None
+                and protected_job_id != self._active_job_id
+                and (self.jobs_root / protected_job_id).is_dir()
+            )
+            unprotected_budget = max(0, self.max_jobs - protected_count)
+            removed: list[Path] = []
+            for job_dir in job_dirs[unprotected_budget:]:
+                if not _JOB_ID_RE.match(job_dir.name):
+                    continue
+                _remove_tree(job_dir)
+                removed.append(job_dir)
+            return removed
 
     def _run_job(self, job: DetectionLabJob, runner: LabRunner) -> None:
-        self._write_status(job, status="running", phase="running")
-        inputs = self._fixed_inputs(job.kind)
-        inputs = {**inputs, "job_dir": job.job_dir}
         try:
-            result = runner(inputs)
-            report_path = self._report_path(job, result)
-            summary = self._summarize_report(job.kind, report_path)
-            self._write_status(job, status="succeeded", phase="complete", report_path=report_path, summary=summary)
-            self._log("info", "detection-lab-job-succeeded", job_id=job.job_id, kind=job.kind)
-        except DetectionLabError as exc:
-            self._write_status(job, status="blocked", phase="run", error={"code": exc.code, "message": exc.message})
-            self._log("warning", "detection-lab-job-blocked", job_id=job.job_id, kind=job.kind, error_code=exc.code)
-        except Exception as exc:  # pragma: no cover - exact exception type is runner-controlled
-            self._write_status(
-                job,
-                status="failed",
-                phase="run",
-                error={"code": "runner_exception", "message": f"Runner failed: {type(exc).__name__}: {redact_diagnostic_text(exc)}"},
-            )
-            self._log("warning", "detection-lab-job-failed", job_id=job.job_id, kind=job.kind, error_type=type(exc).__name__)
+            self._write_status(job, status="running", phase="running")
+            inputs = self._fixed_inputs(job.kind)
+            inputs = {**inputs, "job_dir": job.job_dir}
+            try:
+                result = runner(inputs)
+                report_path = self._report_path(job, result)
+                summary = self._summarize_report(job.kind, report_path)
+                self._write_status(job, status="succeeded", phase="complete", report_path=report_path, summary=summary)
+                self._log("info", "detection-lab-job-succeeded", job_id=job.job_id, kind=job.kind)
+            except DetectionLabError as exc:
+                self._write_status(job, status="blocked", phase="run", error={"code": exc.code, "message": exc.message})
+                self._log("warning", "detection-lab-job-blocked", job_id=job.job_id, kind=job.kind, error_code=exc.code)
+            except Exception as exc:  # pragma: no cover - exact exception type is runner-controlled
+                self._write_status(
+                    job,
+                    status="failed",
+                    phase="run",
+                    error={"code": "runner_exception", "message": f"Runner failed: {type(exc).__name__}: {redact_diagnostic_text(exc)}"},
+                )
+                self._log("warning", "detection-lab-job-failed", job_id=job.job_id, kind=job.kind, error_type=type(exc).__name__)
         finally:
-            self.retain_recent_jobs()
+            self._release(job)
+            self.retain_recent_jobs(protected_job_id=job.job_id)
+
+    def _admit(self, job: DetectionLabJob) -> bool:
+        with self._lock:
+            if self._active_job_id is not None:
+                return False
+            self._active_job_id = job.job_id
+            return True
+
+    def _release(self, job: DetectionLabJob) -> None:
+        with self._lock:
+            if self._active_job_id == job.job_id:
+                self._active_job_id = None
 
     def _create_job(self, kind: LabJobKind) -> DetectionLabJob:
         self.jobs_root.mkdir(parents=True, exist_ok=True)
@@ -208,7 +266,7 @@ class DetectionLabManager:
             candidates = [path for path in self.jobs_root.iterdir() if path.is_dir() and _JOB_ID_RE.match(path.name)]
             if not candidates:
                 raise DetectionLabError("job_not_found", "No detection lab jobs exist")
-            return max(candidates, key=lambda path: path.stat().st_mtime)
+            return max(candidates, key=_job_recency_key)
         if not _JOB_ID_RE.match(job_id):
             raise DetectionLabError("invalid_job_id", "Detection lab job id is invalid")
         return _contained_path(self.jobs_root, job_id)
@@ -274,6 +332,8 @@ class DetectionLabManager:
             _write_json_atomic(job.status_path, bounded_payload)
         if status in {"succeeded", "failed", "blocked"}:
             self._record_outcome(bounded_payload)
+        if status == "blocked":
+            self.retain_recent_jobs(protected_job_id=job.job_id)
 
     def _record_outcome(self, status_payload: Mapping[str, Any]) -> None:
         if self.outcome_recorder is None:
@@ -320,9 +380,10 @@ def summarize_lab_report(kind: str, report: Mapping[str, Any]) -> dict[str, Any]
             summary["metric_delta_totals"] = _int_mapping(metric_deltas.get("totals", {}))
     redaction = report.get("redaction_scan", {})
     if isinstance(redaction, Mapping):
+        findings, _ = take_bounded(redaction.get("findings", []), 8)
         summary["redaction"] = {
             "passed": bool(redaction.get("passed", False)),
-            "findings": [_clip_text(item, 80) for item in list(redaction.get("findings", []))[:8]],
+            "findings": [_clip_text(item, 80) for item in findings],
         }
     return _sanitize_value(summary)  # type: ignore[return-value]
 
@@ -383,17 +444,22 @@ def _sanitize_status(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _sanitize_value(value: Any) -> Any:
-    redacted = redact_diagnostic_value(value)
-    if isinstance(redacted, Mapping):
+    if isinstance(value, Mapping):
         result: dict[str, Any] = {}
-        for index, (key, item) in enumerate(redacted.items()):
-            if index >= MAX_DETAIL_ITEMS:
-                result["truncated"] = True
-                break
-            result[_clip_text(key, 80)] = _sanitize_value(item)
+        entries, truncated = take_bounded(value.items(), MAX_DETAIL_ITEMS)
+        for key, item in entries:
+            result[_clip_text(key, 80)] = (
+                "<redacted>"
+                if is_secret_diagnostic_value(key, item)
+                else _sanitize_value(item)
+            )
+        if truncated:
+            result["truncated"] = True
         return result
-    if isinstance(redacted, (list, tuple)):
-        return [_sanitize_value(item) for item in list(redacted)[:MAX_DETAIL_ITEMS]]
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        items, _ = take_bounded(value, MAX_DETAIL_ITEMS)
+        return [_sanitize_value(item) for item in items]
+    redacted = redact_diagnostic_value(value)
     if isinstance(redacted, str):
         return _clip_text(redacted)
     if isinstance(redacted, bool) or redacted is None:
@@ -413,7 +479,8 @@ def _clip_text(value: object, limit: int = MAX_TEXT_CHARS) -> str:
 def _int_mapping(value: Any) -> dict[str, int]:
     if not isinstance(value, Mapping):
         return {}
-    return {_clip_text(key, 80): _safe_int(item) for key, item in list(value.items())[:MAX_DETAIL_ITEMS]}
+    entries, _ = take_bounded(value.items(), MAX_DETAIL_ITEMS)
+    return {_clip_text(key, 80): _safe_int(item) for key, item in entries}
 
 
 def _safe_int(value: Any) -> int:
@@ -429,6 +496,10 @@ def _utc_now() -> datetime:
 
 def _utc_now_text() -> str:
     return _utc_now().isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _job_recency_key(path: Path) -> tuple[int, str]:
+    return (path.stat().st_mtime_ns, path.name)
 
 
 def _remove_tree(path: Path) -> None:

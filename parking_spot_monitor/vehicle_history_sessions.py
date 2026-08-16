@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 from parking_spot_monitor.occupancy import OccupancyEvent
 from parking_spot_monitor.vehicle_history_images import VehicleHistoryImageError, capture_occupied_images
@@ -22,9 +21,13 @@ from parking_spot_monitor.vehicle_history_models import (
     _validate_close_event,
     _validate_start_event,
 )
+from parking_spot_monitor.vehicle_history_storage_utils import _session_file_signature
 
 
 class VehicleHistorySessionMixin:
+    def active_session_signature(self) -> tuple[tuple[str, int, int, int, int, int], ...]:
+        return _session_file_signature(self.active_dir)
+
     def start_session(self, event: OccupancyEvent) -> SessionRecord:
         _validate_start_event(event)
         for record in self.load_active_sessions():
@@ -96,6 +99,7 @@ class VehicleHistorySessionMixin:
         except OSError as exc:
             self._record_failure(phase="active-unlink", path_name=f"{record.session_id}.json", error=exc)
             raise ArchiveWriteError(_safe_error_message(exc)) from exc
+        self._bump_revision()
         self._log("info", "vehicle-session-closed", spot_id=closed.spot_id, session_id=closed.session_id)
         return closed
 

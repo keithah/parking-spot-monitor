@@ -101,6 +101,8 @@ def _prune_old_frames(frames_dir: Path, *, observed: datetime, retention_hours: 
     cutoff = observed.astimezone(timezone.utc) - timedelta(hours=max(1, retention_hours))
     pruned_count = 0
     pruned_bytes = 0
+    # Timestamped frame names sort lexicographically in chronological order.
+    # Ignore malformed external names: this component only owns valid names.
     for path in frames_dir.glob("*.jpg"):
         timestamp = _timestamp_from_frame_name(path.name)
         if timestamp is None or timestamp >= cutoff:

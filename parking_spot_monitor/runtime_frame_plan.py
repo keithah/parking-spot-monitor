@@ -9,7 +9,10 @@ from parking_spot_monitor.config import RuntimeSettings
 from parking_spot_monitor.detection import DetectionFilterResult
 from parking_spot_monitor.logging import StructuredLogger
 from parking_spot_monitor.occupancy import OccupancyUpdate, update_occupancy
-from parking_spot_monitor.runtime_presence import _log_missed_occupied_spot_diagnostics, _presence_by_spot
+from parking_spot_monitor.runtime_detection_geometry import candidate_in_configured_frame
+from parking_spot_monitor.runtime_log_aggregation import RuntimeLogAggregator
+from parking_spot_monitor.runtime_owner_vehicle_cache import OwnerVehicleSnapshotProvider
+from parking_spot_monitor.runtime_presence import _log_missed_occupied_spot_diagnostics, presence_by_spot
 from parking_spot_monitor.runtime_vehicle_events import _owner_vehicle_quiet_window_alerts
 from parking_spot_monitor.scheduler import QuietWindowStatus, evaluate_quiet_windows, quiet_window_notice_events
 from parking_spot_monitor.state import RuntimeState
@@ -36,6 +39,8 @@ def build_runtime_frame_plan(
     configured_spot_ids: Sequence[str],
     history_archive: VehicleHistoryArchive | None,
     logger: StructuredLogger,
+    owner_vehicle_snapshot_provider: OwnerVehicleSnapshotProvider,
+    log_aggregator: RuntimeLogAggregator | None = None,
 ) -> RuntimeFramePlan:
     quiet_status = evaluate_quiet_windows(settings.quiet_windows, observed_at)
     pending_notice_payloads = _pending_quiet_window_notice_payloads(
@@ -55,21 +60,28 @@ def build_runtime_frame_plan(
         detection_result=detection_result,
         open_suppression_classes=settings.detection.open_suppression_classes,
         min_polygon_overlap_ratio=settings.detection.min_polygon_overlap_ratio,
+        log_aggregator=log_aggregator,
     )
-    presence_by_spot = _presence_by_spot(
+    spot_presence = presence_by_spot(
         detection_result,
         open_suppression_classes=settings.detection.open_suppression_classes,
         min_polygon_overlap_ratio=settings.detection.min_polygon_overlap_ratio,
     )
     occupancy_update = update_occupancy(
         runtime_state.state_by_spot,
-        {spot_id: spot_result.accepted for spot_id, spot_result in detection_result.by_spot.items()},
+        {
+            spot_id: candidate_in_configured_frame(
+                spot_result.accepted,
+                scale=detection_result.coordinate_scale,
+            )
+            for spot_id, spot_result in detection_result.by_spot.items()
+        },
         settings.occupancy,
         observed_at.isoformat(),
         quiet_status,
         snapshot_path,
         configured_spot_ids=configured_spot_ids,
-        presence_by_spot=presence_by_spot,
+        presence_by_spot=spot_presence,
     )
     owner_alert_ids = set(runtime_state.owner_quiet_window_alert_ids)
     owner_alerts = _owner_vehicle_quiet_window_alerts(
@@ -79,6 +91,7 @@ def build_runtime_frame_plan(
         emitted_alert_ids=owner_alert_ids,
         configured_spot_ids=configured_spot_ids,
         logger=logger,
+        owner_vehicle_snapshot_provider=owner_vehicle_snapshot_provider,
     )
     for owner_alert in owner_alerts:
         event_id = owner_alert.get("event_id")
@@ -90,11 +103,12 @@ def build_runtime_frame_plan(
         active_quiet_window_ids=quiet_status.active_window_ids,
         quiet_window_notice_ids=frozenset(emitted_notice_ids),
         owner_quiet_window_alert_ids=frozenset(owner_alert_ids),
+        pending_occupied_alerts=dict(runtime_state.pending_occupied_alerts),
     )
     return RuntimeFramePlan(
         quiet_status=quiet_status,
         pending_notice_payloads=pending_notice_payloads,
-        presence_by_spot=presence_by_spot,
+        presence_by_spot=spot_presence,
         occupancy_update=occupancy_update,
         owner_alerts=owner_alerts,
         runtime_state=updated_state,

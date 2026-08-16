@@ -12,6 +12,8 @@ from parking_spot_monitor.capture import CaptureError, DecodeMode, FrameCaptureR
 from parking_spot_monitor.capture_loop import run_capture_loop
 from parking_spot_monitor.config import load_settings
 from parking_spot_monitor.detection import DetectionError, VehicleDetection
+from parking_spot_monitor.detector_adapter import adapt_detector
+from parking_spot_monitor.decision_memory_store import DecisionMemoryStore
 from parking_spot_monitor.logging import StructuredLogger
 from parking_spot_monitor.occupancy import OccupancyStatus, SpotOccupancyState
 from parking_spot_monitor.runtime_frame import capture_and_detect_runtime_frame
@@ -21,7 +23,7 @@ from parking_spot_monitor.runtime_frame_outcome import (
     prepare_runtime_frame_loop_result,
 )
 from parking_spot_monitor.runtime_health import RuntimeLoopHealthState
-from parking_spot_monitor.state import RuntimeState, save_runtime_state
+from parking_spot_monitor.state import RuntimeState, load_runtime_state, save_runtime_state
 
 SECRET_MARKER = "startup-secret-should-not-leak"
 FAKE_RTSP_VALUE = f"camera-value-{SECRET_MARKER}"
@@ -37,6 +39,13 @@ def fake_environ(**overrides: str) -> dict[str, str]:
     }
     environ.update(overrides)
     return environ
+
+
+def runtime_config_text() -> str:
+    return Path("config.yaml.example").read_text(encoding="utf-8").replace(
+        "model: /models/yolov8n_openvino_model/yolov8n.xml",
+        "model: yolov8n.pt",
+    )
 
 
 def combined_output(capsys: pytest.CaptureFixture[str]) -> str:
@@ -67,7 +76,7 @@ def test_runtime_loop_escalates_weak_primary_detection_and_uses_primary_artifact
 ) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        Path("config.yaml.example").read_text(encoding="utf-8").replace(
+        runtime_config_text().replace(
             "  reconnect_seconds: 5\n",
             "  reconnect_seconds: 5\n"
             "  profiles:\n"
@@ -136,7 +145,7 @@ def test_runtime_loop_escalates_weak_primary_detection_and_uses_primary_artifact
         return object()
 
     exit_code = _main(
-        ["--config", str(config_path), "--data-dir", str(tmp_path)],
+            ["--config", str(config_path), "--data-dir", str(tmp_path), "--log-level", "DEBUG"],
         environ=fake_environ(RTSP_URL_4K=f"high-camera-{SECRET_MARKER}"),
         capture=fake_capture,
         overlay=record_overlay,
@@ -157,7 +166,7 @@ def test_runtime_loop_escalates_weak_primary_detection_and_uses_primary_artifact
     assert '"from_profile":"primary"' in output
     assert '"to_profile":"high_resolution"' in output
     assert '"stream_profile":"high_resolution"' in output
-    assert runtime_state_payload(tmp_path / "state.json")["spots"]["right_spot"]["last_bbox"][0] == pytest.approx(1010 * 3840 / 1458)
+    assert runtime_state_payload(tmp_path / "state.json")["spots"]["right_spot"]["last_bbox"][0] == pytest.approx(1010)
     assert sleeps == [30]
     timeline_frames = sorted((tmp_path / "timeline" / "frames").glob("*.jpg"))
     assert timeline_frames[0].read_bytes() == primary_path.read_bytes()
@@ -252,8 +261,8 @@ def test_runtime_frame_periodic_outcome_preserves_primary_and_final_capture_iden
     assert frame_result.escalated is True
 
 
-def test_runtime_loop_transition_verification_resets_periodic_deadline(
-    tmp_path: Path,
+def test_runtime_loop_transition_enters_occupied_cadence_without_periodic_verification(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     settings = load_settings("config.yaml.example", environ=fake_environ())
     settings = settings.model_copy(
@@ -261,17 +270,25 @@ def test_runtime_loop_transition_verification_resets_periodic_deadline(
             "runtime": settings.runtime.model_copy(
                 update={
                     "health_file": tmp_path / "health.json",
+                    "frame_interval_seconds": 8,
+                    "occupied_frame_interval_seconds": 8,
+                    "stable_frame_interval_seconds": 12,
+                    "stable_settle_frames": 1,
                     "debug_overlay_interval_seconds": 0,
                 }
             ),
+            "occupancy": settings.occupancy.model_copy(
+                update={"confirm_frames": 2, "release_frames": 2}
+            ),
             "stream": settings.stream.model_copy(
-                update={"escalation_verification_seconds": 100}
+                update={"escalation_verification_seconds": 0}
             ),
         }
     )
     primary_path = tmp_path / "latest-primary.jpg"
     high_path = tmp_path / "latest-high.jpg"
     capture_profiles: list[str | None] = []
+    sleeps: list[float] = []
     primary_detection_count = 0
     save_runtime_state(
         tmp_path / "state.json",
@@ -279,11 +296,11 @@ def test_runtime_loop_transition_verification_resets_periodic_deadline(
             state_by_spot={
                 "left_spot": SpotOccupancyState(
                     status=OccupancyStatus.EMPTY,
-                    hit_streak=2,
+                    miss_streak=2,
                 ),
                 "right_spot": SpotOccupancyState(
                     status=OccupancyStatus.EMPTY,
-                    miss_streak=3,
+                    miss_streak=2,
                 ),
             }
         ),
@@ -320,7 +337,9 @@ def test_runtime_loop_transition_verification_resets_periodic_deadline(
             path = Path(frame_path)
             if path == primary_path:
                 primary_detection_count += 1
-                confidence = 0.5 if primary_detection_count == 1 else 0.92
+                if primary_detection_count == 1:
+                    return []
+                confidence = 0.5 if primary_detection_count == 2 else 0.92
                 return [
                     VehicleDetection(
                         class_name="car",
@@ -341,11 +360,7 @@ def test_runtime_loop_transition_verification_resets_periodic_deadline(
                 )
             ]
 
-    timestamps = iter(
-        value
-        for iteration in range(12)
-        for value in (float(iteration * 10), float(iteration * 10 + 1))
-    )
+    timestamps = iter([0.0, 0.0, 12.0, 12.0, 20.0, 20.0])
 
     exit_code = run_capture_loop(
         settings,
@@ -355,23 +370,199 @@ def test_runtime_loop_transition_verification_resets_periodic_deadline(
         overlay=noop_overlay,
         detector_factory=lambda _settings: TransitionThenStableDetector(),
         matrix_delivery=None,
-        sleep=lambda _seconds: None,
-        max_iterations=12,
+        sleep=sleeps.append,
+        max_iterations=3,
         monotonic=lambda: next(timestamps),
+        decision_memory_store=DecisionMemoryStore(
+            tmp_path / "operator-decision-memory.json",
+            checkpoint_interval_seconds=300,
+            checkpoint_max_pending_records=50,
+        ),
     )
 
     assert exit_code == 0
     assert capture_profiles == [
         None,
-        "high_resolution",
-        *([None] * 10),
         None,
         "high_resolution",
+        None,
     ]
+    assert sleeps[:2] == [pytest.approx(12.0), pytest.approx(8.0)]
+    final_state = load_runtime_state(
+        tmp_path / "state.json", ["left_spot", "right_spot"]
+    )
+    assert final_state.state_by_spot["left_spot"].status is OccupancyStatus.OCCUPIED
+    occupied_transitions = [
+        record
+        for record in (
+            json.loads(line)
+            for line in combined_output(capsys).splitlines()
+            if line.startswith("{")
+        )
+        if record.get("event") == "occupancy-state-changed"
+        and record.get("new_status") == OccupancyStatus.OCCUPIED.value
+    ]
+    assert len(occupied_transitions) == 1
+
+
+def test_runtime_loop_logs_both_transition_latencies_and_bounded_cadence_changes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = load_settings("config.yaml.example", environ=fake_environ())
+    settings = settings.model_copy(
+        update={
+            "runtime": settings.runtime.model_copy(
+                update={
+                    "health_file": tmp_path / "health.json",
+                    "frame_interval_seconds": 8,
+                    "occupied_frame_interval_seconds": 8,
+                    "stable_frame_interval_seconds": 12,
+                    "stable_settle_frames": 2,
+                    "debug_overlay_interval_seconds": 0,
+                }
+            ),
+            "occupancy": settings.occupancy.model_copy(
+                update={"confirm_frames": 2, "release_frames": 2}
+            ),
+        }
+    )
+    primary_path = tmp_path / "latest-primary.jpg"
+    high_path = tmp_path / "latest-high.jpg"
+    current_iteration = 0
+    timestamps = [
+        "2026-07-31T05:00:00Z",
+        "2026-07-31T05:00:08Z",
+        "2026-07-31T05:00:16Z",
+        "2026-07-31T05:00:24Z",
+        "2026-07-31T05:00:32Z",
+    ]
+    save_runtime_state(
+        tmp_path / "state.json",
+        RuntimeState(
+            state_by_spot={
+                "left_spot": SpotOccupancyState(status=OccupancyStatus.EMPTY),
+                "right_spot": SpotOccupancyState(
+                    status=OccupancyStatus.OCCUPIED,
+                    last_bbox=(1010, 215, 1395, 355),
+                ),
+            }
+        ),
+    )
+
+    def fake_capture(
+        _settings: object,
+        _data_dir: str | Path,
+        *,
+        stream_profile: str | None = None,
+    ) -> FrameCaptureResult:
+        nonlocal current_iteration
+        if stream_profile is None:
+            current_iteration += 1
+        profile = stream_profile or "primary"
+        size = (3840, 2160) if profile == "high_resolution" else (1458, 806)
+        path = high_path if profile == "high_resolution" else primary_path
+        Image.new("RGB", size, (20, 30, 40)).save(path, format="JPEG")
+        return FrameCaptureResult(
+            timestamp=timestamps[current_iteration - 1],
+            latest_path=path,
+            selected_mode=DecodeMode.SOFTWARE,
+            duration_seconds=1.2 if stream_profile else 0.4,
+            byte_size=path.stat().st_size,
+            frame_geometry=FrameGeometry(stream_profile=profile, expected_size=size),
+        )
+
+    class DepartureThenArrivalDetector:
+        def detect(
+            self,
+            frame_path: str | Path,
+            *,
+            confidence_threshold: float | None = None,
+        ) -> list[VehicleDetection]:
+            path = Path(frame_path)
+            if current_iteration in {2, 3}:
+                return []
+            scale_x = 3840 / 1458 if path == high_path else 1
+            scale_y = 2160 / 806 if path == high_path else 1
+            return [
+                VehicleDetection(
+                    class_name="car",
+                    confidence=0.92,
+                    bbox=(
+                        1010 * scale_x,
+                        215 * scale_y,
+                        1395 * scale_x,
+                        355 * scale_y,
+                    ),
+                )
+            ]
+
+    monotonic_values = iter(
+        [value for second in (0.0, 8.0, 16.0, 24.0, 32.0) for value in (second, second)]
+    )
+    exit_code = run_capture_loop(
+        settings,
+        tmp_path,
+        logger=StructuredLogger(),
+        capture=fake_capture,
+        overlay=noop_overlay,
+        detector_factory=lambda _settings: DepartureThenArrivalDetector(),
+        matrix_delivery=None,
+        sleep=lambda _seconds: None,
+        max_iterations=5,
+        monotonic=lambda: next(monotonic_values),
+        decision_memory_store=DecisionMemoryStore(
+            tmp_path / "operator-decision-memory.json",
+            checkpoint_interval_seconds=300,
+            checkpoint_max_pending_records=50,
+        ),
+    )
+
+    records = [
+        json.loads(line)
+        for line in combined_output(capsys).splitlines()
+        if line.startswith("{")
+    ]
+    assert exit_code == 0
+    departure = next(
+        record
+        for record in records
+        if record["event"] == "occupancy-transition-latency"
+        and record["transition_direction"] == "occupied-to-empty"
+    )
+    assert departure["spot_id"] == "right_spot"
+    assert departure["opposite_evidence_to_confirmation_seconds"] == 16.0
+    assert departure["primary_capture_seconds"] == 0.4
+    assert departure["verification_capture_seconds"] == 1.2
+    assert departure["cadence_reason"] == "occupied"
+    arrival = next(
+        record
+        for record in records
+        if record["event"] == "occupancy-transition-latency"
+        and record["transition_direction"] == "empty-to-occupied"
+    )
+    assert arrival["spot_id"] == "right_spot"
+    assert arrival["opposite_evidence_to_confirmation_seconds"] == 16.0
+    assert arrival["primary_capture_seconds"] == 0.4
+    assert "verification_capture_seconds" not in arrival
+    assert arrival["cadence_reason"] == "partial-streak"
+
+    cadence_changes = [
+        record
+        for record in records
+        if record["event"] == "capture-loop-cadence-changed"
+    ]
+    assert [record["cadence_reason"] for record in cadence_changes] == [
+        "occupied",
+        "transition-settle",
+        "partial-streak",
+        "transition-settle",
+    ]
+    assert cadence_changes[0]["previous_reason"] == "unknown"
 
 
 def test_disabled_adaptive_polling_keeps_fixed_cadence_and_periodic_verification(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     settings = load_settings("config.yaml.example", environ=fake_environ())
     settings = settings.model_copy(
@@ -447,11 +638,24 @@ def test_disabled_adaptive_polling_keeps_fixed_cadence_and_periodic_verification
         sleep=sleeps.append,
         max_iterations=4,
         monotonic=lambda: next(monotonic_values),
+        decision_memory_store=DecisionMemoryStore(
+            tmp_path / "operator-decision-memory.json",
+            checkpoint_interval_seconds=300,
+            checkpoint_max_pending_records=50,
+        ),
     )
 
     assert exit_code == 0
     assert sleeps == [30, 30, 30, 30]
     assert capture_profiles == [None, None, None, None, "high_resolution"]
+    cadence_changes = [
+        json.loads(line)
+        for line in combined_output(capsys).splitlines()
+        if line.startswith("{") and "capture-loop-cadence-changed" in line
+    ]
+    assert len(cadence_changes) == 1
+    assert cadence_changes[0]["previous_reason"] == "unknown"
+    assert cadence_changes[0]["cadence_reason"] == "adaptive-disabled"
 
 
 def test_failed_high_resolution_detection_preserves_primary_capture_identity(tmp_path: Path) -> None:
@@ -499,7 +703,7 @@ def test_failed_high_resolution_detection_preserves_primary_capture_identity(tmp
         settings,
         tmp_path,
         capture=fake_capture,
-        detector=FailingHighDetector(),
+        detector=adapt_detector(FailingHighDetector()),
         detector_factory=lambda _settings: FailingHighDetector(),
         runtime_state=RuntimeState(
             state_by_spot={
@@ -533,9 +737,23 @@ def test_runtime_loop_failed_escalation_records_capture_success_without_processe
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(Path("config.yaml.example").read_text(encoding="utf-8"), encoding="utf-8")
+    config_path.write_text(
+        runtime_config_text()
+        .replace("  confirm_frames: 3", "  confirm_frames: 2")
+        .replace("  release_frames: 3", "  release_frames: 2"),
+        encoding="utf-8",
+    )
     primary_path = tmp_path / "latest-primary.jpg"
     capture_profiles: list[str | None] = []
+    save_runtime_state(
+        tmp_path / "state.json",
+        RuntimeState(
+            state_by_spot={
+                "left_spot": SpotOccupancyState(status=OccupancyStatus.EMPTY),
+                "right_spot": SpotOccupancyState(status=OccupancyStatus.EMPTY),
+            }
+        ),
+    )
 
     def fake_capture(_settings: object, data_dir: str | Path, *, stream_profile: str | None = None) -> FrameCaptureResult:
         capture_profiles.append(stream_profile)
@@ -584,6 +802,11 @@ def test_runtime_loop_failed_escalation_records_capture_success_without_processe
     }
     assert health["last_error"]["phase"] == "capture"
     assert primary_path.exists()
+    state = load_runtime_state(
+        tmp_path / "state.json", ["left_spot", "right_spot"]
+    )
+    assert state.state_by_spot["right_spot"].status is OccupancyStatus.EMPTY
+    assert state.state_by_spot["right_spot"].hit_streak == 0
     assert_no_secret_leak(output + json.dumps(health))
 
 
@@ -591,7 +814,7 @@ def test_runtime_loop_failed_high_resolution_detection_records_high_resolution_c
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(Path("config.yaml.example").read_text(encoding="utf-8"), encoding="utf-8")
+    config_path.write_text(runtime_config_text(), encoding="utf-8")
     capture_profiles: list[str | None] = []
     primary_path = tmp_path / "latest-primary.jpg"
     high_path = tmp_path / "latest-high.jpg"
@@ -647,3 +870,113 @@ def test_runtime_loop_failed_high_resolution_detection_records_high_resolution_c
     assert '"event":"detection-frame-failed"' in output
     assert primary_path.exists()
     assert_no_secret_leak(output + json.dumps(health))
+
+
+@pytest.mark.parametrize("failure_phase", ["capture", "detection"])
+def test_release_verification_failure_preserves_occupied_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    failure_phase: str,
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        runtime_config_text()
+        .replace("  confirm_frames: 3", "  confirm_frames: 2")
+        .replace("  release_frames: 3", "  release_frames: 2"),
+        encoding="utf-8",
+    )
+    primary_path = tmp_path / "latest-primary.jpg"
+    high_path = tmp_path / "latest-high.jpg"
+    capture_profiles: list[str | None] = []
+    save_runtime_state(
+        tmp_path / "state.json",
+        RuntimeState(
+            state_by_spot={
+                "left_spot": SpotOccupancyState(status=OccupancyStatus.EMPTY),
+                "right_spot": SpotOccupancyState(
+                    status=OccupancyStatus.OCCUPIED,
+                    miss_streak=1,
+                    last_bbox=(1010, 215, 1395, 355),
+                ),
+            }
+        ),
+    )
+
+    def fake_capture(
+        _settings: object,
+        data_dir: str | Path,
+        *,
+        stream_profile: str | None = None,
+    ) -> FrameCaptureResult:
+        capture_profiles.append(stream_profile)
+        if stream_profile == "high_resolution" and failure_phase == "capture":
+            raise CaptureError(
+                reason="ffmpeg-timeout",
+                mode=DecodeMode.SOFTWARE,
+                output_path=Path(data_dir) / "latest.jpg",
+                message="high-resolution capture failed",
+                timeout_seconds=15.0,
+            )
+        profile = stream_profile or "primary"
+        size = (3840, 2160) if profile == "high_resolution" else (1458, 806)
+        latest_path = high_path if profile == "high_resolution" else primary_path
+        Image.new("RGB", size, (20, 30, 40)).save(latest_path, format="JPEG")
+        return FrameCaptureResult(
+            timestamp=(
+                "2026-05-18T18:00:01Z"
+                if profile == "high_resolution"
+                else "2026-05-18T18:00:00Z"
+            ),
+            latest_path=latest_path,
+            selected_mode=DecodeMode.SOFTWARE,
+            duration_seconds=0.01,
+            byte_size=latest_path.stat().st_size,
+            frame_geometry=FrameGeometry(stream_profile=profile, expected_size=size),
+        )
+
+    class FailingReleaseDetector:
+        def detect(
+            self,
+            frame_path: str | Path,
+            *,
+            confidence_threshold: float | None = None,
+        ) -> list[VehicleDetection]:
+            if Path(frame_path) == high_path and failure_phase == "detection":
+                raise DetectionError(
+                    "high-resolution detection failed",
+                    model_path="yolov8n.pt",
+                    frame_path=str(frame_path),
+                    phase="predict",
+                    error_type="RuntimeError",
+                )
+            return []
+
+    exit_code = _main(
+        ["--config", str(config_path), "--data-dir", str(tmp_path)],
+        environ=fake_environ(),
+        capture=fake_capture,
+        overlay=noop_overlay,
+        detector_factory=lambda _settings: FailingReleaseDetector(),
+        sleep=lambda _seconds: None,
+        max_iterations=1,
+    )
+
+    output = combined_output(capsys)
+    health = health_payload(tmp_path / "health.json")
+    state = load_runtime_state(
+        tmp_path / "state.json", ["left_spot", "right_spot"]
+    )
+    expected_capture_timestamp = (
+        "2026-05-18T18:00:00Z"
+        if failure_phase == "capture"
+        else "2026-05-18T18:00:01Z"
+    )
+    assert exit_code == 0
+    assert capture_profiles == [None, "high_resolution"]
+    assert state.state_by_spot["right_spot"].status is OccupancyStatus.OCCUPIED
+    assert state.state_by_spot["right_spot"].miss_streak == 1
+    assert '"event":"occupancy-open-event"' not in output
+    assert health["status"] == ("down" if failure_phase == "capture" else "degraded")
+    assert health["last_frame_at"] is None
+    assert health["capture"]["last_success_at"] == expected_capture_timestamp
+    assert health["last_error"]["phase"] == failure_phase

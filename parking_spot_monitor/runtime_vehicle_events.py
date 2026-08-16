@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from parking_spot_monitor.detection import DetectionFilterResult
@@ -12,11 +11,15 @@ from parking_spot_monitor.logging import StructuredLogger, redact_diagnostic_tex
 from parking_spot_monitor.matrix_alerts import (
     OCCUPIED_SPOT_EVENT_TYPE,
     OWNER_VEHICLE_QUIET_WINDOW_EVENT_TYPE,
+    occupied_spot_event_id,
     owner_vehicle_quiet_window_event_id,
 )
 from parking_spot_monitor.occupancy import OccupancyEvent, OccupancyEventType, OccupancyStatus
-from parking_spot_monitor.owner_vehicles import load_owner_vehicle_registry
 from parking_spot_monitor.runtime_health import safe_error_context as _safe_error_context
+from parking_spot_monitor.runtime_owner_vehicle_cache import (
+    OwnerVehicleSnapshotProvider,
+    OwnerVehicleSnapshotUnavailableError,
+)
 from parking_spot_monitor.scheduler import QuietWindowStatus
 from parking_spot_monitor.vehicle_history_alert_payloads import (
     likely_vehicle_payload,
@@ -42,6 +45,30 @@ class _VehicleHistoryStepResult(Generic[_T]):
     errors: list[dict[str, Any]]
 
 
+def build_occupied_transition_alerts(
+    events: Sequence[OccupancyEvent], enriched_alerts: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    enriched_by_transition = {
+        (str(alert.get("spot_id", "")), str(alert.get("observed_at", ""))): alert for alert in enriched_alerts
+    }
+    alerts: list[dict[str, Any]] = []
+    for event in events:
+        if (event.event_type is not OccupancyEventType.STATE_CHANGED
+            or event.previous_status is OccupancyStatus.OCCUPIED
+            or event.new_status is not OccupancyStatus.OCCUPIED):
+            continue
+        enrichment = dict(enriched_by_transition.get((event.spot_id, str(event.observed_at)), {}))
+        base: dict[str, Any] = dict(
+            event_type=OCCUPIED_SPOT_EVENT_TYPE, spot_id=event.spot_id,
+            observed_at=event.observed_at, source_timestamp=event.source_timestamp,
+            occupied_snapshot_path=event.snapshot_path,
+        )
+        payload = base | enrichment | base
+        payload["event_id"] = occupied_spot_event_id(payload)
+        alerts.append(payload)
+    return alerts
+
+
 def _owner_vehicle_quiet_window_alerts(
     history_archive: VehicleHistoryArchive | None,
     *,
@@ -50,6 +77,7 @@ def _owner_vehicle_quiet_window_alerts(
     emitted_alert_ids: set[str],
     configured_spot_ids: Sequence[str],
     logger: StructuredLogger,
+    owner_vehicle_snapshot_provider: OwnerVehicleSnapshotProvider,
 ) -> list[dict[str, Any]]:
     if history_archive is None or not quiet_status.active:
         return []
@@ -59,8 +87,11 @@ def _owner_vehicle_quiet_window_alerts(
     configured = set(configured_spot_ids)
     alerts: list[dict[str, Any]] = []
     try:
-        registry = load_owner_vehicle_registry(history_archive.root / "owner-vehicles.json")
-        sessions = history_archive.load_active_sessions()
+        snapshot = owner_vehicle_snapshot_provider.snapshot(history_archive)
+        registry = snapshot.registry
+        sessions = snapshot.active_sessions
+    except OwnerVehicleSnapshotUnavailableError:
+        return []
     except Exception as exc:
         logger.warning(
             "owner-vehicle-alert-scan-failed",

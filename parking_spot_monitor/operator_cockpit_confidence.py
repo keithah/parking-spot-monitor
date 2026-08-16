@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import heapq
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -124,7 +125,7 @@ def _confidence_memory_lines(memory: Any, spot_ids: Sequence[str]) -> list[str]:
 
 def _summarize_timeline_frames(frames_dir: Path, *, now: datetime, logger: StructuredLogger | None) -> list[str]:
     try:
-        paths = [path for path in frames_dir.iterdir() if path.is_file()]
+        paths = (path for path in frames_dir.iterdir() if path.is_file())
     except FileNotFoundError:
         log_load_problem(logger, label="timeline", reason="missing", error_type="missing")
         return ["- unavailable (missing timeline frames directory)."]
@@ -133,18 +134,30 @@ def _summarize_timeline_frames(frames_dir: Path, *, now: datetime, logger: Struc
         log_load_problem(logger, label="timeline", reason="scan_error", error_type=error_type)
         return [f"- unavailable ({error_type})."]
 
-    bounded_paths = sorted(paths)[-MAX_LINES_PER_SECTION * 20 :]
-    parsed = [timeline_frame_time(path) for path in bounded_paths]
-    valid_times = sorted(time for time in parsed if time is not None)
-    ignored = len([time for time in parsed if time is None])
-    if not valid_times:
+    try:
+        bounded_paths = heapq.nlargest(MAX_LINES_PER_SECTION * 20, paths, key=lambda path: path.name)
+    except FileNotFoundError:
+        log_load_problem(logger, label="timeline", reason="missing", error_type="missing")
+        return ["- unavailable (missing timeline frames directory)."]
+    except OSError as exc:
+        error_type = redact_diagnostic_text(exc.__class__.__name__)
+        log_load_problem(logger, label="timeline", reason="scan_error", error_type=error_type)
+        return [f"- unavailable ({error_type})."]
+    oldest = newest = None
+    ignored = 0
+    for path in bounded_paths:
+        frame_time = timeline_frame_time(path)
+        if frame_time is None:
+            ignored += 1
+            continue
+        oldest = frame_time if oldest is None or frame_time < oldest else oldest
+        newest = frame_time if newest is None or frame_time > newest else newest
+    if oldest is None or newest is None:
         suffix = f"; ignored {ignored} unparseable filename(s)" if ignored else ""
         return [f"- no timestamped retained frames found{suffix}."]
-    oldest = valid_times[0]
-    newest = valid_times[-1]
     newest_age = age_label(newest, now)
     return [
-        f"- retained timestamped frames {len(valid_times)}; newest {newest_age}; oldest {age_label(oldest, now)}.",
+        f"- retained timestamped frames {len(bounded_paths) - ignored}; newest {newest_age}; oldest {age_label(oldest, now)}.",
         f"- filename scan only; image bytes were not opened; ignored {ignored} unparseable filename(s).",
     ]
 

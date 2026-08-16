@@ -2,38 +2,42 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from parking_monitor.matrix_outbox_delivery import MatrixOutboxDelivery
 from parking_monitor.outbox import LocalOutbox
-from parking_spot_monitor.capture import CaptureError, FrameCaptureResult, StreamProfileCapture, capture_latest
-from parking_spot_monitor.detection import (
-    DetectionError,
-    UltralyticsVehicleDetector,
-)
-from parking_spot_monitor.detection_lab import DetectionLabManager
+from parking_spot_monitor.capture import CaptureError, StreamProfileCapture, capture_latest
+from parking_spot_monitor.detection import DetectionError
+from parking_spot_monitor.openvino_detector import OpenVinoVehicleDetector
+from parking_spot_monitor.detector_adapter import SharedLazyDetector, adapt_detector
+from parking_spot_monitor.decision_memory_runtime import runtime_decision_memory_store
+from parking_spot_monitor.decision_memory_store import DecisionMemoryStore
 from parking_spot_monitor.errors import ConfigError
 from parking_spot_monitor.live_proof import run_live_proof_once
 from parking_spot_monitor.logging import StructuredLogger, setup_logging
 from parking_spot_monitor.matrix_client import MatrixClient
-from parking_spot_monitor.matrix_cockpit import MatrixOperatorCockpitContext
-from parking_spot_monitor.matrix_commands import MatrixCommandService
 from parking_spot_monitor.matrix_snapshots import prune_event_snapshots
 from parking_spot_monitor.capture_loop import run_capture_loop
-from parking_spot_monitor.config import RuntimeSettings, load_settings
-from parking_spot_monitor.operator_cockpit import build_who_snapshot_response
-from parking_spot_monitor.operator_feedback import OperatorFeedbackLabeler
+from parking_spot_monitor.config import RuntimeSettings, load_settings, validate_model_path
 from parking_spot_monitor.paths import RuntimePaths, resolve_runtime_paths
 from parking_spot_monitor.runtime_health import matrix_outbox_health_payload as _matrix_outbox_health_payload
+from parking_spot_monitor.runtime_lifecycle import ShutdownState, _close_resources
 from parking_spot_monitor.runtime_decision_memory import _append_lab_outcome_memory
 from parking_spot_monitor.runtime_detection import _process_detection_for_capture
-from parking_spot_monitor.runtime_overlay import _write_debug_overlay, _write_overlay_for_capture
+from parking_spot_monitor.runtime_overlay import _write_debug_overlay, write_overlay_for_capture
+from parking_spot_monitor.runtime_snapshot_retention import startup_retryable_retained_snapshots
 from parking_spot_monitor.vehicle_history import VehicleHistoryArchive
+from parking_spot_monitor.vehicle_history_images import recover_vehicle_image_artifacts
+
+if TYPE_CHECKING:
+    from parking_spot_monitor.matrix_commands import MatrixCommandService
 
 DEFAULT_CONFIG_PATH = "/config/config.yaml"
 DEFAULT_DATA_DIR = "/data"
@@ -92,6 +96,7 @@ def _main(
     matrix_delivery_factory: Callable[[RuntimeSettings, Path, StructuredLogger], Any] | None = None,
     matrix_command_service_factory: Callable[[RuntimeSettings, Path, StructuredLogger, VehicleHistoryArchive], Any | None] | None = None,
     now: Callable[[], datetime] | None = None,
+    random_unit: Callable[[], float] = random.random,
 ) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -121,6 +126,7 @@ def _main(
         settings = load_settings(config_path, environ=os.environ if environ is None else environ)
         paths = resolve_runtime_paths(settings, data_dir)
         settings = _with_effective_runtime_paths(settings, paths)
+        validate_model_path(settings.detection.model)
     except ConfigError as exc:
         _log_config_error(logger, exc, config_path=config_path)
         return 2
@@ -140,32 +146,46 @@ def _main(
         logger.info("startup-ready", config_path=config_path, data_dir=str(paths.data_dir), mode="validate-config")
         return 0
 
-    retention_result = prune_event_snapshots(
-        paths.snapshots_dir,
-        retention_count=settings.storage.snapshot_retention_count,
-        logger=logger,
-        trigger="startup",
-    )
+    vehicle_recovery_pending = True
+    snapshot_recovery_pending = True
+    snapshot_protection_unavailable = False
+
+    def run_startup_maintenance(*, trigger: str) -> int:
+        nonlocal vehicle_recovery_pending, snapshot_recovery_pending, snapshot_protection_unavailable
+        if vehicle_recovery_pending:
+            vehicle_result = recover_vehicle_image_artifacts(paths.vehicle_history_dir)
+            vehicle_recovery_pending = vehicle_result.pending
+            if vehicle_recovery_pending:
+                logger.warning(
+                    "vehicle-image-recovery-pending",
+                    root=str(paths.vehicle_history_dir),
+                    recovered_count=vehicle_result.recovered,
+                )
+        if snapshot_recovery_pending and not snapshot_protection_unavailable:
+            protected_snapshots = startup_retryable_retained_snapshots(paths.matrix_outbox_file, logger=logger)
+            if protected_snapshots is None:
+                snapshot_protection_unavailable = True
+            else:
+                retention_result = prune_event_snapshots(
+                    paths.snapshots_dir,
+                    retention_count=settings.storage.snapshot_retention_count,
+                    logger=logger,
+                    trigger=trigger,
+                    protected_snapshots=protected_snapshots,
+                )
+                snapshot_recovery_pending = retention_result.failed_count > 0
+        return int(vehicle_recovery_pending) + int(snapshot_recovery_pending)
+
+    startup_retention_failure_count = run_startup_maintenance(trigger="startup")
+
+    def continue_startup_maintenance() -> int:
+        return run_startup_maintenance(trigger="startup-continuation")
 
     logger.info("startup-ready", config_path=config_path, data_dir=str(paths.data_dir), mode=mode)
-    def default_capture(
-        loaded_settings: RuntimeSettings,
-        output_dir: str | Path,
-        *,
-        stream_profile: str | None = None,
-    ) -> FrameCaptureResult:
-        return capture_latest(
-            loaded_settings,
-            output_dir,
-            logger=logger,
-            stream_profile=stream_profile,
-        )
-
-    capture_fn = capture if capture is not None else default_capture
+    capture_fn = capture if capture is not None else partial(capture_latest, logger=logger, timeout_seconds=settings.stream.capture_timeout_seconds)
     overlay_fn = overlay if overlay is not None else _write_debug_overlay
-    detector_fn = detector_factory if detector_factory is not None else _default_detector_factory
+    detector_fn = detector_factory if detector_factory is not None else lambda settings: _default_detector_factory(settings, logger=logger)
     matrix_factory = matrix_delivery_factory if matrix_delivery_factory is not None else _default_matrix_delivery_factory
-    command_factory = matrix_command_service_factory if matrix_command_service_factory is not None else _default_matrix_command_service_factory
 
     if args.capture_once:
         return _capture_once(settings, paths.data_dir, logger=logger, capture=capture_fn, overlay=overlay_fn, detector_factory=detector_fn)
@@ -181,30 +201,56 @@ def _main(
                 matrix_delivery=matrix_delivery,
             )
         finally:
-            _close_if_available(matrix_delivery)
+            _close_resources((("matrix_delivery", matrix_delivery),), logger=logger)
 
     history_archive = VehicleHistoryArchive(paths.vehicle_history_dir, logger=logger)
-    matrix_delivery = matrix_factory(settings, paths.data_dir, logger)
-    matrix_command_service = command_factory(settings, paths.data_dir, logger, history_archive)
+    decision_memory_store = runtime_decision_memory_store(settings.runtime, paths.decision_memory_file, monotonic=time.monotonic, logger=logger)
+    matrix_delivery: Any | None = None
+    matrix_command_service: Any | None = None
     try:
+        matrix_delivery = matrix_factory(settings, paths.data_dir, logger)
+        shared_detector = SharedLazyDetector(lambda: detector_fn(settings))
+        if matrix_command_service_factory is None:
+            matrix_command_service = _default_matrix_command_service_factory(
+                settings,
+                paths.data_dir,
+                logger,
+                history_archive,
+                incident_detector=shared_detector,
+                decision_memory_store=decision_memory_store,
+            )
+        else:
+            matrix_command_service = matrix_command_service_factory(settings, paths.data_dir, logger, history_archive)
+        shutdown_state = ShutdownState()
         return run_capture_loop(
             settings,
             paths.data_dir,
             logger=logger,
             capture=capture_fn,
             overlay=overlay_fn,
-            detector_factory=detector_fn,
+            detector_factory=lambda _settings: shared_detector,
             matrix_delivery=matrix_delivery,
             history_archive=history_archive,
             matrix_command_service=matrix_command_service,
             sleep=sleep,
+            wait=shutdown_state.wait if sleep is time.sleep else None,
+            shutdown_state=shutdown_state,
             max_iterations=max_iterations,
             now=now,
-            startup_retention_failure_count=retention_result.failed_count,
+            random_unit=random_unit,
+            startup_retention_failure_count=startup_retention_failure_count,
+            startup_maintenance=continue_startup_maintenance,
+            decision_memory_store=decision_memory_store,
         )
     finally:
-        _close_if_available(matrix_command_service)
-        _close_if_available(matrix_delivery)
+        _close_resources(
+            (
+                ("matrix_commands", matrix_command_service),
+                ("matrix_delivery", matrix_delivery),
+                ("decision_memory", decision_memory_store),
+            ),
+            logger=logger,
+        )
 
 
 def _capture_once(
@@ -221,10 +267,10 @@ def _capture_once(
     except CaptureError as exc:
         logger.error("capture-failed", **exc.diagnostics())
         return 1
-    if not _write_overlay_for_capture(settings, result.latest_path, data_dir, logger=logger, overlay=overlay):
+    if not write_overlay_for_capture(settings, result.latest_path, data_dir, logger=logger, overlay=overlay):
         return 1
     try:
-        detector = detector_factory(settings)
+        detector = adapt_detector(detector_factory(settings))
         _process_detection_for_capture(
             settings,
             detector,
@@ -241,27 +287,15 @@ def _capture_once(
     return 0
 
 
-def _close_if_available(resource: Any | None) -> None:
-    close = getattr(resource, "close", None)
-    if callable(close):
-        close()
-
-
-def _default_detector_factory(settings: RuntimeSettings) -> UltralyticsVehicleDetector:
-    return UltralyticsVehicleDetector(settings.detection.model)
-
-
-class _LazyIncidentReplayDetector:
-    """Lazy Matrix incident-review detector to avoid model loads at command-service startup."""
-
-    def __init__(self, settings: RuntimeSettings) -> None:
-        self._settings = settings
-        self._detector: Any | None = None
-
-    def detect(self, frame_path: str | Path, **kwargs: Any) -> Any:
-        if self._detector is None:
-            self._detector = _default_detector_factory(self._settings)
-        return self._detector.detect(frame_path, **kwargs)
+def _default_detector_factory(
+    settings: RuntimeSettings, *, logger: StructuredLogger | None = None
+) -> OpenVinoVehicleDetector:
+    return OpenVinoVehicleDetector(
+        settings.detection.model,
+        device=settings.detection.openvino_device,
+        inference_image_size=settings.detection.inference_image_size,
+        logger=logger,
+    )
 
 
 def _default_matrix_delivery_factory(settings: RuntimeSettings, data_dir: Path, logger: StructuredLogger) -> MatrixOutboxDelivery:
@@ -272,10 +306,11 @@ def _default_matrix_delivery_factory(settings: RuntimeSettings, data_dir: Path, 
         timeout_seconds=settings.matrix.timeout_seconds,
         retry_attempts=settings.matrix.retry_attempts,
         retry_backoff_seconds=settings.matrix.retry_backoff_seconds,
+        retry_jitter_ratio=settings.matrix.retry_jitter_ratio,
         logger=logger,
     )
     outbox = LocalOutbox(paths.matrix_outbox_file)
-    return MatrixOutboxDelivery(
+    delivery = MatrixOutboxDelivery(
         client=client,
         room_id=settings.matrix.room_id,
         data_dir=paths.data_dir,
@@ -283,7 +318,11 @@ def _default_matrix_delivery_factory(settings: RuntimeSettings, data_dir: Path, 
         outbox=outbox,
         logger=logger,
         snapshot_retention_count=settings.storage.snapshot_retention_count,
+        outbox_retry_max_seconds=settings.matrix.outbox_retry_max_seconds,
+        outbox_retry_jitter_ratio=settings.matrix.retry_jitter_ratio,
     )
+    delivery.start_worker(retry_interval_seconds=settings.matrix.outbox_retry_interval_seconds)
+    return delivery
 
 
 def _default_matrix_command_service_factory(
@@ -291,7 +330,10 @@ def _default_matrix_command_service_factory(
     data_dir: Path,
     logger: StructuredLogger,
     archive: VehicleHistoryArchive,
-) -> MatrixCommandService | None:
+    *,
+    incident_detector: object,
+    decision_memory_store: DecisionMemoryStore | None = None,
+) -> "MatrixCommandService | None":
     if not settings.matrix.command_authorized_senders:
         logger.info(
             "matrix-command-disabled",
@@ -300,8 +342,17 @@ def _default_matrix_command_service_factory(
             reason="no-authorized-senders",
         )
         return None
+    from parking_spot_monitor.detection_lab import DetectionLabManager
+    from parking_spot_monitor.matrix_cockpit import MatrixOperatorCockpitContext
+    from parking_spot_monitor.matrix_commands import MatrixCommandService
+    from parking_spot_monitor.operator_cockpit import build_who_snapshot_response
+    from parking_spot_monitor.operator_feedback import OperatorFeedbackLabeler
+
     paths = resolve_runtime_paths(settings, data_dir)
-    feedback_labeler = OperatorFeedbackLabeler(data_dir=paths.data_dir, snapshots_dir=paths.snapshots_dir, logger=logger)
+    feedback_labeler = OperatorFeedbackLabeler(data_dir=paths.data_dir, snapshots_dir=paths.snapshots_dir, logger=logger, decision_memory_store=decision_memory_store)
+
+    def record_outcome(status_payload: Mapping[str, Any]) -> None:
+        _append_lab_outcome_memory(decision_memory_store or paths.decision_memory_file, status_payload, data_dir=paths.data_dir, logger=logger)
 
     def who_snapshot_provider(base_text: str) -> Any:
         return build_who_snapshot_response(
@@ -314,9 +365,10 @@ def _default_matrix_command_service_factory(
     client = MatrixClient(
         homeserver=settings.matrix.homeserver,
         access_token=settings.matrix.access_token.value,
-        timeout_seconds=settings.matrix.timeout_seconds,
-        retry_attempts=settings.matrix.retry_attempts,
+        timeout_seconds=settings.matrix.command_request_timeout_seconds,
+        retry_attempts=settings.matrix.command_retry_attempts,
         retry_backoff_seconds=settings.matrix.retry_backoff_seconds,
+        retry_jitter_ratio=settings.matrix.retry_jitter_ratio,
         logger=logger,
     )
     return MatrixCommandService(
@@ -327,6 +379,7 @@ def _default_matrix_command_service_factory(
         command_prefix=settings.matrix.command_prefix,
         bot_user_id=settings.matrix.user_id,
         logger=logger,
+        unauthorized_reply_cooldown_seconds=settings.matrix.unauthorized_reply_cooldown_seconds,
         cockpit_context=MatrixOperatorCockpitContext(
             settings=settings,
             data_dir=paths.data_dir,
@@ -335,25 +388,14 @@ def _default_matrix_command_service_factory(
             matrix_outbox_path=paths.matrix_outbox_file,
             latest_path=paths.latest_frame,
             snapshots_dir=paths.snapshots_dir,
-            detection_lab_manager=_default_detection_lab_manager(settings, paths, logger),
-            incident_detector=_LazyIncidentReplayDetector(settings),
+            detection_lab_manager=DetectionLabManager(
+                paths.data_dir, logger=logger, outcome_recorder=record_outcome
+            ),
+            incident_detector=incident_detector,
         ),
         feedback_labeler=feedback_labeler,
         who_snapshot_provider=who_snapshot_provider,
     )
-
-
-def _default_detection_lab_manager(
-    settings: RuntimeSettings,
-    paths: RuntimePaths,
-    logger: StructuredLogger,
-) -> DetectionLabManager:
-    del settings
-
-    def record_outcome(status_payload: Mapping[str, Any]) -> None:
-        _append_lab_outcome_memory(paths.decision_memory_file, status_payload, data_dir=paths.data_dir, logger=logger)
-
-    return DetectionLabManager(paths.data_dir, logger=logger, outcome_recorder=record_outcome)
 
 
 def _startup_mode(*, validate_config: bool, capture_once: bool, live_proof_once: bool) -> str:

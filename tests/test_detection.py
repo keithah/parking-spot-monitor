@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import builtins
+from io import StringIO
+import json
 import math
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 
 from parking_spot_monitor.config import DetectionConfig
@@ -15,6 +19,7 @@ from parking_spot_monitor.detection import (
     VehicleDetection,
     filter_spot_detections,
 )
+from parking_spot_monitor.logging import StructuredLogger
 
 
 LEFT_SPOT = [(0, 0), (100, 0), (100, 100), (0, 100)]
@@ -252,6 +257,17 @@ def test_detection_config_rejects_invalid_thresholds(kwargs: dict[str, float]) -
         DetectionConfig.model_validate(values)
 
 
+def test_detection_config_defaults_to_openvino_gpu() -> None:
+    config = DetectionConfig.model_validate(
+        {
+            "model": "yolov8n.pt", "confidence_threshold": 0.35, "vehicle_classes": ["car"],
+            "min_bbox_area_px": 500, "min_polygon_overlap_ratio": 0.25,
+        }
+    )
+
+    assert config.openvino_device == "GPU"
+
+
 @pytest.mark.parametrize("bbox", [(0, 0, 10), (10, 0, 0, 10)])
 def test_vehicle_detection_rejects_invalid_bbox_shape_or_order(bbox: tuple[int, ...]) -> None:
     with pytest.raises(ValueError, match="bbox"):
@@ -297,15 +313,144 @@ class FakeResult:
 
 class FakeYOLO:
     constructed_with: list[str] = []
+    instances: list["FakeYOLO"] = []
+    next_results: list[FakeResult] = []
+    export_calls: list[dict[str, object]] = []
 
     def __init__(self, model_path: str) -> None:
         self.constructed_with.append(model_path)
+        self.instances.append(self)
         self.predict_calls: list[dict[str, object]] = []
-        self.results: list[FakeResult] = []
+        self.results = list(self.next_results)
 
     def predict(self, **kwargs: object) -> list[FakeResult]:
         self.predict_calls.append(kwargs)
         return self.results
+
+    def export(self, *, format: str, imgsz: int | None = None) -> None:
+        assert format == "openvino"
+        self.export_calls.append({"format": format, "imgsz": imgsz})
+        model_path = Path(self.constructed_with[-1])
+        emitted = model_path.with_name(f"{model_path.stem}_openvino_model")
+        emitted.mkdir()
+        (emitted / f"{model_path.stem}.xml").write_text("IR", encoding="utf-8")
+        (emitted / f"{model_path.stem}.bin").write_bytes(b"weights")
+
+
+@pytest.fixture(autouse=True)
+def reset_fake_yolo() -> None:
+    FakeYOLO.constructed_with = []
+    FakeYOLO.instances = []
+    FakeYOLO.next_results = []
+    FakeYOLO.export_calls = []
+
+
+def test_ultralytics_detector_defers_backend_construction_until_first_prediction(tmp_path: Path) -> None:
+    detector = UltralyticsVehicleDetector("lazy.pt", yolo_class=FakeYOLO)
+
+    assert FakeYOLO.constructed_with == []
+    detector.detect(tmp_path / "frame.jpg")
+    assert FakeYOLO.constructed_with == ["lazy.pt"]
+    assert len(FakeYOLO.instances) == 1
+
+
+def test_openvino_detector_stages_read_only_model_caches_ir_and_logs_active_after_prediction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parking_spot_monitor import detection as detection_module
+
+    model_path = tmp_path / "yolov8n.pt"
+    model_path.write_bytes(b"source model")
+    model_path.chmod(0o444)
+    cache_root = tmp_path / "cache"
+    monkeypatch.setattr(detection_module, "OPENVINO_CACHE_ROOT", cache_root)
+    stream = StringIO()
+    detector = UltralyticsVehicleDetector(
+        str(model_path), backend="openvino", device="GPU?token=top-secret", yolo_class=FakeYOLO,
+        logger=StructuredLogger(stream=stream),
+    )
+
+    detector.detect(tmp_path / "frame.jpg")
+    detector.detect(tmp_path / "next.jpg")
+
+    emitted = list(cache_root.glob("*_openvino_model"))
+    assert len(emitted) == 1
+    assert (emitted[0] / "yolov8n.xml").is_file()
+    assert (emitted[0] / "yolov8n.bin").is_file()
+    assert FakeYOLO.constructed_with[0] == str(model_path)
+    assert FakeYOLO.constructed_with[1] != str(model_path)
+    assert FakeYOLO.constructed_with[2] == str(emitted[0])
+    assert FakeYOLO.instances[-1].predict_calls == [
+        {"source": str(tmp_path / "frame.jpg"), "verbose": False, "device": "GPU?token=top-secret"},
+        {"source": str(tmp_path / "next.jpg"), "verbose": False, "device": "GPU?token=top-secret"},
+    ]
+    assert [json.loads(line) for line in stream.getvalue().splitlines()] == [{
+        "event": "detector-openvino-active", "level": "INFO", "requested_backend": "openvino",
+        "active_backend": "openvino", "device": "GPU?token=<redacted>",
+    }]
+
+
+def test_openvino_detector_exports_configured_inference_image_size_and_keys_cache_by_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parking_spot_monitor import detection as detection_module
+
+    model_path = tmp_path / "yolov8n.pt"
+    model_path.write_bytes(b"source model")
+    monkeypatch.setattr(detection_module, "OPENVINO_CACHE_ROOT", tmp_path / "cache")
+    detector = UltralyticsVehicleDetector(
+        str(model_path), backend="openvino", device="GPU", inference_image_size=1280, yolo_class=FakeYOLO
+    )
+
+    detector.detect(tmp_path / "frame.jpg", inference_image_size=1280)
+
+    assert len(list((tmp_path / "cache").glob("*_openvino_model"))) == 1
+    assert FakeYOLO.export_calls == [{"format": "openvino", "imgsz": 1280}]
+    assert detection_module._openvino_cache_path(model_path, 640) != detection_module._openvino_cache_path(model_path, 1280)
+
+
+def test_openvino_prediction_failure_falls_back_to_cpu_with_structured_warning(tmp_path: Path) -> None:
+    class GpuFailingYOLO(FakeYOLO):
+        def predict(self, **kwargs: object) -> list[FakeResult]:
+            self.predict_calls.append(kwargs)
+            if self.constructed_with[-1].endswith("_openvino_model"):
+                raise RuntimeError("token=top-secret GPU unavailable")
+            return self.results
+
+    model_path = tmp_path / "yolov8n.pt"
+    model_path.write_bytes(b"source model")
+    stream = StringIO()
+    detector = UltralyticsVehicleDetector(
+        str(model_path), backend="openvino", device="GPU", yolo_class=GpuFailingYOLO,
+        logger=StructuredLogger(stream=stream),
+    )
+
+    assert detector.detect(tmp_path / "frame.jpg") == []
+    assert detector.backend == "cpu"
+    assert json.loads(stream.getvalue()) == {
+        "event": "detector-openvino-fallback", "level": "WARNING", "error_type": "RuntimeError",
+        "error_message": "token=<redacted> GPU unavailable", "requested_backend": "openvino", "active_backend": "cpu",
+    }
+
+
+def test_ultralytics_detector_retries_backend_construction_after_failure(tmp_path: Path) -> None:
+    attempts = 0
+
+    class FailsOnceYOLO(FakeYOLO):
+        def __init__(self, model_path: str) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("first load failed")
+            super().__init__(model_path)
+
+    detector = UltralyticsVehicleDetector("retry.pt", yolo_class=FailsOnceYOLO)
+
+    with pytest.raises(DetectionError) as exc_info:
+        detector.detect(tmp_path / "first.jpg")
+    assert exc_info.value.diagnostics()["phase"] == "model_load"
+    assert detector.detect(tmp_path / "second.jpg") == []
+    assert attempts == 2
 
 
 class FakeTensor:
@@ -330,15 +475,31 @@ def test_ultralytics_detector_forwards_configured_inference_image_size(tmp_path)
 
     detector.detect(tmp_path / "frame.jpg", confidence_threshold=0.35, inference_image_size=1280)
 
-    assert detector._model.predict_calls == [  # type: ignore[attr-defined]
+    assert FakeYOLO.instances[-1].predict_calls == [
         {"source": str(tmp_path / "frame.jpg"), "conf": 0.35, "imgsz": 1280, "verbose": False}
     ]
 
 
-def test_ultralytics_detector_normalizes_fake_results_and_forwards_confidence(tmp_path) -> None:
-    FakeYOLO.constructed_with = []
+def test_ultralytics_detector_accepts_in_memory_image() -> None:
+    FakeYOLO.next_results = [
+        FakeResult(
+            boxes=FakeBoxes(xyxy=[[1, 2, 11, 22]], conf=[0.91], cls=[2]),
+            names={2: "car"},
+        )
+    ]
     detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=FakeYOLO)
-    detector._model.results = [  # type: ignore[attr-defined]
+    image = Image.new("RGB", (32, 24))
+
+    detections = detector.detect_image(image, confidence_threshold=0.2, inference_image_size=320)
+
+    assert detections == [VehicleDetection(class_name="car", confidence=0.91, bbox=(1, 2, 11, 22))]
+    assert FakeYOLO.instances[-1].predict_calls == [
+        {"source": image, "verbose": False, "conf": 0.2, "imgsz": 320}
+    ]
+
+
+def test_ultralytics_detector_normalizes_fake_results_and_forwards_confidence(tmp_path) -> None:
+    FakeYOLO.next_results = [
         FakeResult(
             boxes=FakeBoxes(
                 xyxy=FakeTensor([[1, 2, 11, 22], [30.5, 40.5, 70.5, 90.5]]),
@@ -348,6 +509,7 @@ def test_ultralytics_detector_normalizes_fake_results_and_forwards_confidence(tm
             names={2: "car", 7: "truck"},
         )
     ]
+    detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=FakeYOLO)
 
     detections = detector.detect(tmp_path / "frame.jpg", confidence_threshold=0.35)
 
@@ -355,33 +517,33 @@ def test_ultralytics_detector_normalizes_fake_results_and_forwards_confidence(tm
         VehicleDetection(class_name="car", confidence=0.91, bbox=(1, 2, 11, 22)),
         VehicleDetection(class_name="truck", confidence=0.42, bbox=(30.5, 40.5, 70.5, 90.5)),
     ]
-    assert detector._model.predict_calls == [  # type: ignore[attr-defined]
+    assert FakeYOLO.instances[-1].predict_calls == [
         {"source": str(tmp_path / "frame.jpg"), "conf": 0.35, "verbose": False}
     ]
     assert FakeYOLO.constructed_with == ["yolov8n.pt"]
 
 
 def test_ultralytics_detector_supports_empty_and_multiple_result_batches(tmp_path) -> None:
-    detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=FakeYOLO)
-    detector._model.results = [  # type: ignore[attr-defined]
+    FakeYOLO.next_results = [
         FakeResult(boxes=None, names={}),
         FakeResult(boxes=FakeBoxes(xyxy=[], conf=[], cls=[]), names={}),
         FakeResult(boxes=FakeBoxes(xyxy=[[1, 1, 5, 5]], conf=[0.6], cls=[0]), names=["car"]),
         FakeResult(boxes=FakeBoxes(xyxy=[[10, 10, 20, 20]], conf=[0.7], cls=[1]), names={"1": "truck"}),
     ]
+    detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=FakeYOLO)
 
     assert detector.detect(tmp_path / "frame.jpg") == [
         VehicleDetection(class_name="car", confidence=0.6, bbox=(1, 1, 5, 5)),
         VehicleDetection(class_name="truck", confidence=0.7, bbox=(10, 10, 20, 20)),
     ]
-    assert detector._model.predict_calls == [{"source": str(tmp_path / "frame.jpg"), "verbose": False}]  # type: ignore[attr-defined]
+    assert FakeYOLO.instances[-1].predict_calls == [{"source": str(tmp_path / "frame.jpg"), "verbose": False}]
 
 
 def test_ultralytics_detector_uses_stable_unknown_class_name(tmp_path) -> None:
-    detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=FakeYOLO)
-    detector._model.results = [  # type: ignore[attr-defined]
+    FakeYOLO.next_results = [
         FakeResult(boxes=FakeBoxes(xyxy=[[1, 1, 5, 5]], conf=[0.6], cls=[99]), names={})
     ]
+    detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=FakeYOLO)
 
     assert detector.detect(tmp_path / "frame.jpg") == [
         VehicleDetection(class_name="unknown_99", confidence=0.6, bbox=(1, 1, 5, 5))
@@ -398,8 +560,8 @@ def test_ultralytics_detector_uses_stable_unknown_class_name(tmp_path) -> None:
     ],
 )
 def test_ultralytics_detector_raises_safe_error_for_malformed_results(tmp_path, boxes: object) -> None:
+    FakeYOLO.next_results = [FakeResult(boxes=boxes, names={0: "car"})]
     detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=FakeYOLO)
-    detector._model.results = [FakeResult(boxes=boxes, names={0: "car"})]  # type: ignore[attr-defined]
 
     with pytest.raises(DetectionError) as exc_info:
         detector.detect(tmp_path / "frame.jpg")
@@ -421,8 +583,9 @@ def test_ultralytics_detector_raises_safe_error_for_import_failure(monkeypatch) 
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
 
+    detector = UltralyticsVehicleDetector("yolov8n.pt")
     with pytest.raises(DetectionError) as exc_info:
-        UltralyticsVehicleDetector("yolov8n.pt")
+        detector.detect(Path("frame.jpg"))
 
     diagnostic = exc_info.value.diagnostics()
     assert diagnostic == {
@@ -441,8 +604,9 @@ def test_ultralytics_detector_raises_safe_error_for_construction_failure() -> No
         def __init__(self, model_path: str) -> None:
             raise RuntimeError(f"bad model {model_path}")
 
+    detector = UltralyticsVehicleDetector("bad.pt", yolo_class=FailingYOLO)
     with pytest.raises(DetectionError) as exc_info:
-        UltralyticsVehicleDetector("bad.pt", yolo_class=FailingYOLO)
+        detector.detect(Path("frame.jpg"))
 
     assert exc_info.value.diagnostics() == {
         "phase": "model_load",
@@ -472,6 +636,30 @@ def test_ultralytics_detector_raises_safe_error_for_prediction_failure(tmp_path)
         "error_type": "RuntimeError",
         "message": "predict failed access_token=<redacted>",
     }
+
+
+def test_ultralytics_in_memory_prediction_failure_uses_stable_safe_frame_label() -> None:
+    class PredictFailYOLO:
+        def __init__(self, model_path: str) -> None:
+            self.model_path = model_path
+
+        def predict(self, **kwargs: object) -> list[FakeResult]:
+            raise RuntimeError("in-memory predict failed token=secret")
+
+    detector = UltralyticsVehicleDetector("yolov8n.pt", yolo_class=PredictFailYOLO)
+    image = Image.new("RGB", (2, 2), (17, 23, 31))
+
+    with pytest.raises(DetectionError) as exc_info:
+        detector.detect_image(image)
+
+    assert exc_info.value.diagnostics() == {
+        "phase": "predict",
+        "model_path": "yolov8n.pt",
+        "frame_path": "<in-memory-image>",
+        "error_type": "RuntimeError",
+        "message": "in-memory predict failed token=<redacted>",
+    }
+    assert repr(image) not in str(exc_info.value)
 
 
 def test_detection_error_redacts_secret_bearing_model_and_frame_paths() -> None:

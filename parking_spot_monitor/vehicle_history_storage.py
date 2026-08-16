@@ -5,9 +5,11 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
-from parking_spot_monitor.logging import StructuredLogger, redact_diagnostic_text, redact_diagnostic_value
+from parking_spot_monitor.logging import StructuredLogger
+from parking_spot_monitor.vehicle_history_correction_cache import CorrectionReplayCache
+from parking_spot_monitor.vehicle_history_storage_utils import _latest_session_record
 from parking_spot_monitor.vehicle_history_models import (
     MAX_PROFILE_FILE_BYTES,
     MAX_SESSION_FILE_BYTES,
@@ -37,6 +39,8 @@ class VehicleHistoryStorageMixin:
         self._failure_count = 0
         self._last_error: dict[str, Any] | None = None
         self._mutation_revision = 0
+        self._correction_revision = 0
+        self._correction_replay_cache = CorrectionReplayCache()
 
     def mutation_revision(self) -> int:
         """Monotonic counter bumped on every archive write that affects health_snapshot."""
@@ -45,11 +49,20 @@ class VehicleHistoryStorageMixin:
     def _bump_revision(self) -> None:
         self._mutation_revision += 1
 
+    def correction_revision(self) -> int:
+        return self._correction_revision
+
+    def _bump_correction_revision(self) -> None:
+        self._correction_revision += 1
+
     def load_active_sessions(self) -> list[SessionRecord]:
         return self._load_records(self.active_dir)
 
     def list_closed_sessions(self) -> list[SessionRecord]:
         return self._load_records(self.closed_dir)
+
+    def iter_closed_sessions(self) -> Iterator[SessionRecord]:
+        return self._iter_records(self.closed_dir, ordered=False)
 
     def resolve_wrong_match_subject(self, subject_id: str) -> str:
         for directory in (self.active_dir, self.closed_dir):
@@ -60,10 +73,10 @@ class VehicleHistoryStorageMixin:
                     return subject_id
 
         latest_match: SessionRecord | None = None
-        for record in self._iter_records(self.active_dir):
+        for record in self._iter_records(self.active_dir, ordered=False):
             if record.spot_id == subject_id:
                 latest_match = _latest_session_record(latest_match, record)
-        for record in self._iter_records(self.closed_dir):
+        for record in self.iter_closed_sessions():
             if record.spot_id == subject_id:
                 latest_match = _latest_session_record(latest_match, record)
         return subject_id if latest_match is None else latest_match.session_id
@@ -81,9 +94,12 @@ class VehicleHistoryStorageMixin:
         )
         return records
 
-    def _iter_records(self, directory: Path) -> Iterator[SessionRecord]:
+    def _iter_records(self, directory: Path, *, ordered: bool = True) -> Iterator[SessionRecord]:
         directory.mkdir(parents=True, exist_ok=True)
-        for path in sorted(directory.glob("*.json")):
+        paths: Iterable[Path] = directory.glob("*.json")
+        if ordered:
+            paths = sorted(paths)
+        for path in paths:
             record = self._load_record(path)
             if record is not None:
                 yield record
@@ -310,11 +326,3 @@ class VehicleHistoryStorageMixin:
         if self.logger is None:
             return
         getattr(self.logger, level)(event, **fields)
-
-
-def _latest_session_record(current: SessionRecord | None, candidate: SessionRecord) -> SessionRecord:
-    if current is None:
-        return candidate
-    current_time = str(current.ended_at or current.started_at)
-    candidate_time = str(candidate.ended_at or candidate.started_at)
-    return candidate if candidate_time >= current_time else current

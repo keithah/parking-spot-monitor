@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -16,6 +16,9 @@ MAX_PROFILE_FILE_BYTES = 500_000
 MAX_CORRECTION_LINE_BYTES = 16_000
 MAX_CORRECTION_TEXT_LENGTH = 160
 MAX_CORRECTION_INVALID_LINES = 200
+MAX_CORRECTION_EVENTS = 10_000
+MAX_CORRECTION_FILE_BYTES = 16 * 1024 * 1024
+MAX_CORRECTION_COMPACT_BYTES = 12 * 1024 * 1024
 PROFILE_STATUS_ACTIVE = "active"
 OWNER_PROFILE_MIN_ASSIGNMENT_CONFIDENCE = 0.95
 
@@ -114,6 +117,12 @@ class ProfileCorrectionEvent:
             raise ArchiveSchemaError("profile_summary_requested correction requires profile_id")
 
 @dataclass(frozen=True)
+class CorrectionReplaySignature:
+    revision: int
+    corrections_stat: tuple[int, int, int, int, int] | None
+    quarantine_stat: tuple[int, int, int, int, int] | None
+
+@dataclass(frozen=True)
 class CorrectionReplayState:
     labels: Mapping[str, str]
     merges: Mapping[str, str]
@@ -123,6 +132,8 @@ class CorrectionReplayState:
     quarantine_count: int
     last_action: str | None
     last_created_at: str | None
+    canonical_profile_ids: Mapping[str, str] = field(default_factory=dict)
+    matrix_event_ids: frozenset[str] = frozenset()
 
 @dataclass(frozen=True)
 class ProfileAssignment:

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
+import secrets
+import stat as stat_module
+import warnings
 from datetime import datetime, timezone
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -9,6 +12,8 @@ from PIL import Image, UnidentifiedImageError
 
 from parking_spot_monitor.capture import CaptureError, capture_latest
 from parking_spot_monitor.config import RuntimeSettings
+from parking_spot_monitor.image_budget import ImageBudgetError, encode_jpeg_under_budget
+from parking_spot_monitor.jpeg_artifacts import JpegDecodeError, open_decoded_rgb_jpeg
 from parking_spot_monitor.incident_review import build_incident_replay
 from parking_spot_monitor.logging import StructuredLogger, redact_diagnostic_text, redact_diagnostic_value
 from parking_spot_monitor.matrix_models import MatrixCommandResponse
@@ -33,6 +38,16 @@ from parking_spot_monitor.operator_cockpit_shared import (
 )
 from parking_spot_monitor.operator_cockpit_memory import format_operator_why_reply
 from parking_spot_monitor.operator_timeline import DISPLAY_TIMEZONE, nearest_timeline_frame, parse_incident_time
+
+
+_WHO_SNAPSHOT_OPERATIONAL_ERRORS = (
+    ImageBudgetError,
+    JpegDecodeError,
+    OSError,
+    UnidentifiedImageError,
+    Image.DecompressionBombError,
+    Image.DecompressionBombWarning,
+)
 
 
 def build_latest_snapshot_response(
@@ -98,7 +113,6 @@ def build_who_snapshot_response(
     try:
         capture = capture_func(settings, Path(data_dir), logger=logger)
         latest_path = Path(capture.latest_path)
-        snapshot = _prepare_who_snapshot_for_matrix(latest_path, data_dir=Path(data_dir), now=observed_now, logger=logger)
     except CaptureError as exc:
         reason = redact_diagnostic_text(exc.reason or exc.__class__.__name__)
         _log_snapshot_failure(logger, reason=reason, error_type=exc.__class__.__name__)
@@ -108,6 +122,7 @@ def build_who_snapshot_response(
         _log_snapshot_failure(logger, reason=reason, error_type=exc.__class__.__name__)
         return MatrixCommandResponse(text=_prepend_who_snapshot_line(base_text, _who_snapshot_unavailable_line(reason)))
 
+    snapshot = _prepare_who_snapshot_for_matrix(latest_path, data_dir=Path(data_dir), now=observed_now, logger=logger)
     if snapshot.state != "available" or snapshot.path is None or snapshot.info is None:
         reason = redact_diagnostic_text(snapshot.error_type or "unavailable")
         _log_snapshot_failure(logger, reason=reason, error_type="invalid_snapshot")
@@ -186,8 +201,10 @@ def _prepare_incident_snapshot_for_matrix(path: Path, *, data_dir: Path, spot_id
     destination = data_dir / INCIDENT_MATRIX_SNAPSHOT_TEMPLATE.format(spot_id=spot_id)
     try:
         return _resize_who_snapshot_for_matrix(path, destination=destination, now=now, logger=logger)
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
-        error_type = redact_diagnostic_text(exc.__class__.__name__)
+    except _WHO_SNAPSHOT_OPERATIONAL_ERRORS as exc:
+        error_type = redact_diagnostic_text(
+            exc.source_error_type if isinstance(exc, JpegDecodeError) and exc.source_error_type else exc.__class__.__name__
+        )
         _log_snapshot_failure(logger, reason="incident_resize_failed", error_type=error_type)
         return LatestSnapshotValidation(state="error", error_type="resize failed")
 
@@ -249,58 +266,107 @@ def _prepare_who_snapshot_for_matrix(path: Path, *, data_dir: Path, now: datetim
     destination = data_dir / WHO_MATRIX_SNAPSHOT_FILENAME
     try:
         return _resize_who_snapshot_for_matrix(path, destination=destination, now=now, logger=logger)
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
-        error_type = redact_diagnostic_text(exc.__class__.__name__)
+    except _WHO_SNAPSHOT_OPERATIONAL_ERRORS as exc:
+        error_type = redact_diagnostic_text(
+            exc.source_error_type if isinstance(exc, JpegDecodeError) and exc.source_error_type else exc.__class__.__name__
+        )
         _log_snapshot_failure(logger, reason="resize_failed", error_type=error_type)
         return LatestSnapshotValidation(state="error", error_type="resize failed")
 
 
 def _resize_who_snapshot_for_matrix(path: Path, *, destination: Path, now: datetime, logger: StructuredLogger | None) -> LatestSnapshotValidation:
-    with Image.open(path) as image:
-        working = image.convert("RGB")
-    width, height = working.size
-    if width <= 0 or height <= 0:
-        raise ValueError("invalid image dimensions")
+    with open_decoded_rgb_jpeg(path, initial_max_dimension=WHO_MATRIX_INITIAL_MAX_DIMENSION) as decoded:
+        width, height = decoded.source_width, decoded.source_height
+        result = encode_jpeg_under_budget(
+            decoded.image,
+            max_bytes=MAX_WHO_MATRIX_IMAGE_BYTES,
+            initial_max_dimension=WHO_MATRIX_INITIAL_MAX_DIMENSION,
+            min_dimension=WHO_MATRIX_MIN_DIMENSION,
+            dimension_scale=0.85,
+            qualities=WHO_MATRIX_JPEG_QUALITIES,
+            resampling=getattr(getattr(Image, "Resampling", Image), "LANCZOS"),
+        )
 
-    max_dimension = min(max(width, height), WHO_MATRIX_INITIAL_MAX_DIMENSION)
-    resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+    destination_mode = _who_snapshot_destination_mode(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    while max_dimension >= WHO_MATRIX_MIN_DIMENSION:
-        target_width, target_height = _bounded_dimensions(width, height, max_dimension)
-        resized = working.resize((target_width, target_height), resampling)
-        for quality in WHO_MATRIX_JPEG_QUALITIES:
-            buffer = BytesIO()
-            resized.save(buffer, format="JPEG", quality=quality, optimize=True)
-            if buffer.tell() <= MAX_WHO_MATRIX_IMAGE_BYTES:
-                payload = buffer.getbuffer()
-                destination.write_bytes(payload)
-                stat = destination.stat()
-                output_width, output_height = resized.size
-                _log_who_snapshot_resized(
+    stat = _publish_who_snapshot(destination, result.data, mode=destination_mode, logger=logger)
+    _log_who_snapshot_resized(
+        logger,
+        source_path=path,
+        destination_path=destination,
+        source_width=width,
+        source_height=height,
+        output_width=result.width,
+        output_height=result.height,
+        byte_size=len(result.data),
+        quality=result.quality,
+        attempts=result.attempts,
+    )
+    return LatestSnapshotValidation(
+        state="available",
+        path=destination,
+        info={"mimetype": "image/jpeg", "size": len(result.data), "w": result.width, "h": result.height},
+        freshness="fresh",
+        age=age_label(datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc), now),
+    )
+
+
+def _who_snapshot_destination_mode(destination: Path) -> int | None:
+    try:
+        return stat_module.S_IMODE(destination.stat().st_mode)
+    except FileNotFoundError:
+        return None
+
+
+def _publish_who_snapshot(
+    destination: Path,
+    data: bytes,
+    *,
+    mode: int | None,
+    logger: StructuredLogger | None,
+) -> os.stat_result:
+    temporary = destination.with_name(f".{destination.name}.{secrets.token_hex(8)}.tmp")
+    file_descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        if mode is not None:
+            os.fchmod(file_descriptor, mode)
+        view = memoryview(data)
+        try:
+            offset = 0
+            while offset < len(view):
+                written = os.write(file_descriptor, view[offset:])
+                if written <= 0:
+                    raise OSError("temporary snapshot write made no progress")
+                offset += written
+        finally:
+            view.release()
+        os.fsync(file_descriptor)
+        os.close(file_descriptor)
+        file_descriptor = -1
+        stat = temporary.stat()
+        os.replace(temporary, destination)
+        return stat
+    finally:
+        if file_descriptor >= 0:
+            try:
+                os.close(file_descriptor)
+            except OSError:
+                pass
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            try:
+                _log_snapshot_failure(
                     logger,
-                    source_path=path,
+                    reason="temp_cleanup_failed",
+                    error_type=exc.__class__.__name__,
                     destination_path=destination,
-                    source_width=width,
-                    source_height=height,
-                    output_width=output_width,
-                    output_height=output_height,
-                    byte_size=payload.nbytes,
-                    quality=quality,
+                    temporary_name=temporary.name,
                 )
-                return LatestSnapshotValidation(
-                    state="available",
-                    path=destination,
-                    info={"mimetype": "image/jpeg", "size": payload.nbytes, "w": output_width, "h": output_height},
-                    freshness="fresh",
-                    age=age_label(datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc), now),
-                )
-        max_dimension = int(max_dimension * 0.85)
-    raise ValueError("resized image exceeds Matrix upload budget")
-
-
-def _bounded_dimensions(width: int, height: int, max_dimension: int) -> tuple[int, int]:
-    scale = min(1.0, max_dimension / max(width, height))
-    return max(1, int(width * scale)), max(1, int(height * scale))
+            except Exception:
+                pass
 
 
 def _log_who_snapshot_resized(logger: StructuredLogger | None, **fields: Any) -> None:
@@ -329,11 +395,19 @@ def _validate_latest_snapshot(path: Path, *, now: datetime, logger: StructuredLo
         _log_latest_snapshot_problem(logger, reason="too_large", error_type="too large", byte_size=stat.st_size)
         return LatestSnapshotValidation(state="error", error_type="too large")
     try:
-        with Image.open(path) as image:
-            width, height = image.size
-            image_format = image.format
-            image.verify()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(path) as image:
+                width, height = image.size
+                image_format = image.format
+                image.verify()
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
         _log_latest_snapshot_problem(logger, reason="invalid_jpeg", error_type="invalid JPEG", exception_type=exc.__class__.__name__)
         return LatestSnapshotValidation(state="error", error_type="invalid JPEG")
     if image_format != "JPEG" or width <= 0 or height <= 0:

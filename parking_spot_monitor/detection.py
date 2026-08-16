@@ -4,9 +4,15 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+import hashlib
+import logging
 import math
 from os import PathLike
-from typing import Any, Iterable, Mapping, Sequence
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+from typing import Any, Iterable, Mapping, Protocol, Sequence, runtime_checkable
 
 from parking_spot_monitor.geometry import (
     PolygonInput,
@@ -15,9 +21,12 @@ from parking_spot_monitor.geometry import (
     bbox_polygon_overlap_ratio,
     point_in_polygon,
 )
-from parking_spot_monitor.logging import redact_diagnostic_text
+from parking_spot_monitor.logging import StructuredLogger, redact_diagnostic_text
 
 BBoxTuple = tuple[float, float, float, float]
+
+_LOGGER = logging.getLogger(__name__)
+OPENVINO_CACHE_ROOT = Path("/tmp/parking-spot-monitor/openvino")
 
 
 class DetectionError(RuntimeError):
@@ -144,6 +153,7 @@ class DetectionFilterResult:
 
     by_spot: dict[str, SpotDetectionResult]
     rejection_counts: dict[RejectionReason, int]
+    coordinate_scale: tuple[float, float] = (1.0, 1.0)
 
 
 @dataclass(frozen=True)
@@ -152,22 +162,42 @@ class _EvaluatedCandidate:
     detection: VehicleDetection
 
 
+@runtime_checkable
+class InMemoryDetector(Protocol):
+    """Detector that can consume an already-decoded image without filesystem I/O."""
+
+    def detect_image(
+        self,
+        image: object,
+        *,
+        confidence_threshold: float | None = None,
+        inference_image_size: int | None = None,
+    ) -> list[VehicleDetection]: ...
+
+
 class UltralyticsVehicleDetector:
     """Lazy Ultralytics YOLO adapter that emits detector-neutral vehicles."""
 
-    def __init__(self, model_path: str, *, yolo_class: Callable[[str], Any] | None = None) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        *,
+        backend: str = "cpu",
+        device: str = "cpu",
+        inference_image_size: int | None = None,
+        yolo_class: Callable[[str], Any] | None = None,
+        logger: StructuredLogger | None = None,
+    ) -> None:
         self.model_path = str(model_path)
-        try:
-            yolo = yolo_class if yolo_class is not None else _load_ultralytics_yolo()
-            self._model = yolo(self.model_path)
-        except DetectionError:
-            raise
-        except Exception as exc:
-            raise _detection_error_from_exception(
-                exc,
-                model_path=self.model_path,
-                phase="model_load",
-            ) from exc
+        self.backend = backend
+        self.device = device
+        self.inference_image_size = inference_image_size
+        self._yolo_class = yolo_class
+        self._model: Any | None = None
+        self._model_lock = threading.Lock()
+        self._uses_cpu_fallback = False
+        self._openvino_active_logged = False
+        self._logger = logger
 
     def detect(
         self,
@@ -179,14 +209,65 @@ class UltralyticsVehicleDetector:
         """Run one model prediction and normalize all result batches."""
 
         safe_frame_path = str(frame_path)
-        predict_kwargs: dict[str, Any] = {"source": safe_frame_path, "verbose": False}
+        return self._predict(
+            safe_frame_path,
+            confidence_threshold=confidence_threshold,
+            inference_image_size=inference_image_size,
+            frame_label=safe_frame_path,
+        )
+
+    def detect_image(
+        self,
+        image: object,
+        *,
+        confidence_threshold: float | None = None,
+        inference_image_size: int | None = None,
+    ) -> list[VehicleDetection]:
+        """Run one model prediction directly against an in-memory image."""
+
+        return self._predict(
+            image,
+            confidence_threshold=confidence_threshold,
+            inference_image_size=inference_image_size,
+            frame_label="<in-memory-image>",
+        )
+
+    def _predict(
+        self,
+        source: object,
+        *,
+        confidence_threshold: float | None,
+        inference_image_size: int | None,
+        frame_label: str,
+    ) -> list[VehicleDetection]:
+        predict_kwargs: dict[str, Any] = {"source": source, "verbose": False}
         if confidence_threshold is not None:
             predict_kwargs["conf"] = confidence_threshold
         if inference_image_size is not None:
             predict_kwargs["imgsz"] = inference_image_size
 
+        if self.backend == "openvino":
+            predict_kwargs["device"] = self.device
+        elif self._uses_cpu_fallback:
+            predict_kwargs["device"] = "cpu"
+
         try:
-            results = self._model.predict(**predict_kwargs)
+            results = self._load_model().predict(**predict_kwargs)
+        except DetectionError:
+            raise
+        except Exception as exc:
+            if self.backend == "openvino":
+                results = self._fallback_to_cpu_and_predict(exc, predict_kwargs=predict_kwargs, frame_path=frame_label)
+            else:
+                raise _detection_error_from_exception(
+                    exc,
+                    model_path=self.model_path,
+                    phase="predict",
+                    frame_path=frame_label,
+                ) from exc
+
+        self._log_openvino_active()
+        try:
             return _normalize_ultralytics_results(results)
         except DetectionError:
             raise
@@ -195,8 +276,127 @@ class UltralyticsVehicleDetector:
                 exc,
                 model_path=self.model_path,
                 phase="predict",
-                frame_path=safe_frame_path,
+                frame_path=frame_label,
             ) from exc
+
+    def _load_model(self) -> Any:
+        model = self._model
+        if model is not None:
+            return model
+        with self._model_lock:
+            model = self._model
+            if model is not None:
+                return model
+            try:
+                yolo = self._yolo_class if self._yolo_class is not None else _load_ultralytics_yolo()
+                self._yolo_class = yolo
+                model = self._load_openvino_model(yolo) if self.backend == "openvino" else yolo(self.model_path)
+            except DetectionError:
+                raise
+            except Exception as exc:
+                raise _detection_error_from_exception(
+                    exc,
+                    model_path=self.model_path,
+                    phase="model_load",
+                ) from exc
+            self._model = model
+            return model
+
+    def _load_openvino_model(self, yolo: Callable[[str], Any]) -> Any:
+        source_model = yolo(self.model_path)
+        source_model_path = _resolved_model_path(source_model, self.model_path)
+        cache_path = _openvino_cache_path(source_model_path, self.inference_image_size)
+        if not _has_openvino_ir(cache_path, source_model_path.stem):
+            if cache_path.exists():
+                _remove_openvino_cache(cache_path)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="parking-spot-monitor-openvino-") as staging_directory:
+                staged_model_path = Path(staging_directory) / source_model_path.name
+                shutil.copy2(source_model_path, staged_model_path)
+                staged_model = yolo(str(staged_model_path))
+                export_kwargs: dict[str, Any] = {"format": "openvino"}
+                if self.inference_image_size is not None:
+                    export_kwargs["imgsz"] = self.inference_image_size
+                staged_model.export(**export_kwargs)
+                emitted_directory = staged_model_path.with_name(f"{staged_model_path.stem}_openvino_model")
+                if not _has_openvino_ir(emitted_directory, staged_model_path.stem):
+                    raise FileNotFoundError(
+                        f"OpenVINO export did not emit {staged_model_path.stem}.xml and {staged_model_path.stem}.bin"
+                    )
+                shutil.copytree(emitted_directory, cache_path)
+        return yolo(str(cache_path))
+
+    def _fallback_to_cpu_and_predict(self, error: Exception, *, predict_kwargs: dict[str, Any], frame_path: str) -> Any:
+        self._activate_cpu_fallback(error, phase="predict", frame_path=frame_path)
+        try:
+            return self._model.predict(**{**predict_kwargs, "device": "cpu"})
+        except Exception as exc:
+            raise _detection_error_from_exception(
+                exc, model_path=self.model_path, phase="predict", frame_path=frame_path
+            ) from exc
+
+    def _activate_cpu_fallback(self, error: Exception, *, phase: str, frame_path: str | None = None) -> None:
+        try:
+            yolo = self._yolo_class if self._yolo_class is not None else _load_ultralytics_yolo()
+            cpu_model = yolo(self.model_path)
+        except Exception as exc:
+            raise _detection_error_from_exception(
+                exc, model_path=self.model_path, phase=phase, frame_path=frame_path
+            ) from exc
+        self._model = cpu_model
+        self.backend = "cpu"
+        self._uses_cpu_fallback = True
+        fields = {
+            "error_type": type(error).__name__, "error_message": redact_diagnostic_text(error),
+            "requested_backend": "openvino", "active_backend": "cpu",
+        }
+        if self._logger is not None:
+            self._logger.warning("detector-openvino-fallback", **fields)
+        else:
+            _LOGGER.warning("detector-openvino-fallback", extra={"event": "detector-openvino-fallback", **fields})
+
+    def _log_openvino_active(self) -> None:
+        if self.backend != "openvino" or self._openvino_active_logged:
+            return
+        self._openvino_active_logged = True
+        fields = {"requested_backend": "openvino", "active_backend": "openvino", "device": self.device}
+        if self._logger is not None:
+            self._logger.info("detector-openvino-active", **fields)
+        else:
+            _LOGGER.info("detector-openvino-active", extra={"event": "detector-openvino-active", **fields})
+
+
+def _openvino_cache_path(source_model_path: Path, inference_image_size: int | None = None) -> Path:
+    resolved_path = source_model_path.resolve(strict=False)
+    try:
+        source_hash = hashlib.sha256()
+        with resolved_path.open("rb") as source_file:
+            for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+                source_hash.update(chunk)
+        identity = f"{resolved_path}:{source_hash.hexdigest()}:imgsz={inference_image_size}"
+    except OSError:
+        identity = f"{resolved_path}:missing:imgsz={inference_image_size}"
+    identity_hash = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return OPENVINO_CACHE_ROOT / f"{source_model_path.stem}-{identity_hash}_openvino_model"
+
+
+def _resolved_model_path(model: Any, configured_model_path: str) -> Path:
+    checkpoint_path = getattr(model, "ckpt_path", None)
+    if checkpoint_path:
+        return Path(str(checkpoint_path))
+    loaded_model = getattr(model, "model", None)
+    return Path(str(getattr(loaded_model, "pt_path", None) or configured_model_path))
+
+
+def _has_openvino_ir(model_directory: Path, model_stem: str) -> bool:
+    return (model_directory / f"{model_stem}.xml").is_file() and (model_directory / f"{model_stem}.bin").is_file()
+
+
+def _remove_openvino_cache(cache_path: Path) -> None:
+    if cache_path.is_dir():
+        shutil.rmtree(cache_path)
+    else:
+        cache_path.unlink()
 
 
 def translate_crop_detection(detection: VehicleDetection, *, offset_x: int, offset_y: int) -> VehicleDetection:

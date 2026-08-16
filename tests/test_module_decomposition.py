@@ -160,22 +160,120 @@ def _function_calls(relative_path: str, function_name: str) -> set[str]:
     raise AssertionError(f"{function_name} not found in {relative_path}")
 
 
+def test_legacy_dependency_lock_tests_are_archived() -> None:
+    archive = ROOT / "archive" / "2026-08-openvino-cutover" / "tests"
+    assert (archive / "test_dependency_lock_contract.py").is_file()
+    assert not (ROOT / "tests" / "test_dependency_lock_contract.py").exists()
+
+
+def test_runtime_decision_memory_does_not_import_runtime_detection() -> None:
+    imports = _imported_module_names(
+        "parking_spot_monitor/runtime_decision_memory.py"
+    )
+    assert "parking_spot_monitor.runtime_detection" not in imports
+    capture_imports = _imported_names(
+        "parking_spot_monitor/capture_loop.py",
+        "parking_spot_monitor.runtime_decision_memory",
+    )
+    assert "build_detection_memory_records" in capture_imports
+
+
+def test_confirmed_dead_retry_and_replay_declarations_are_absent() -> None:
+    assert "ReplayValidationError" not in _class_names(
+        "parking_spot_monitor/replay.py"
+    )
+    assert "_retry_reason" not in _function_names(
+        "src/parking_monitor/matrix_outbox_delivery.py"
+    )
+
+
+def test_outbox_is_decomposed_behind_a_small_compatibility_facade() -> None:
+    caps = {
+        "src/parking_monitor/outbox.py": 450,
+        "src/parking_monitor/outbox_derivatives.py": 80,
+        "src/parking_monitor/matrix_outbox_delivery.py": 650,
+        "src/parking_monitor/matrix_outbox_timing.py": 80,
+        "src/parking_monitor/matrix_outbox_occupied_fallback.py": 80,
+        "src/parking_monitor/matrix_outbox_snapshots.py": 300,
+        "src/parking_monitor/outbox_locking.py": 80,
+        "src/parking_monitor/outbox_models.py": 500,
+        "src/parking_monitor/outbox_reconciliation.py": 100,
+        "src/parking_monitor/outbox_storage.py": 500,
+    }
+    for path, max_lines in caps.items():
+        assert (ROOT / path).exists()
+        assert _line_count(path) <= max_lines, path
+
+
 def test_matrix_module_is_a_small_compatibility_shim() -> None:
     assert _line_count("parking_spot_monitor/matrix.py") <= 220
     module_caps = {
         "parking_spot_monitor/matrix_command_catalog.py": 720,
         "parking_spot_monitor/matrix_command_runtime.py": 140,
+        "parking_spot_monitor/matrix_cancellation.py": 100,
         "parking_spot_monitor/matrix_client.py": 260,
         "parking_spot_monitor/matrix_commands.py": 740,
         "parking_spot_monitor/matrix_cockpit.py": 430,
         "parking_spot_monitor/matrix_delivery.py": 280,
+        "parking_spot_monitor/file_descriptor_binding.py": 180,
+        "parking_spot_monitor/bounded_descriptor_io.py": 120,
+        "parking_spot_monitor/jpeg_artifacts.py": 350,
+        "parking_spot_monitor/jpeg_decoding.py": 180,
+        "parking_spot_monitor/owned_file_cleanup.py": 150,
+        "parking_spot_monitor/owned_file_disposal.py": 200,
+        "parking_spot_monitor/owned_disposal_manifest.py": 200,
+        "parking_spot_monitor/owned_file_recovery.py": 180,
+        "parking_spot_monitor/owned_directory_durability.py": 60,
+        "parking_spot_monitor/matrix_upload_derivatives.py": 400,
+        "parking_spot_monitor/matrix_retention_logging.py": 80,
+        "parking_spot_monitor/matrix_snapshot_storage.py": 320,
+        "parking_spot_monitor/matrix_retained_publication.py": 180,
+        "parking_spot_monitor/matrix_snapshot_naming.py": 80,
         "parking_spot_monitor/matrix_models.py": 100,
         "parking_spot_monitor/matrix_snapshots.py": 430,
+        "parking_spot_monitor/vehicle_history_images.py": 220,
+        "parking_spot_monitor/matrix_sync.py": 100,
         "parking_spot_monitor/matrix_dispatch.py": 410,
     }
     for path, max_lines in module_caps.items():
         assert (ROOT / path).exists()
         assert _line_count(path) <= max_lines
+
+    derivative_source = (ROOT / "parking_spot_monitor/matrix_upload_derivatives.py").read_text(encoding="utf-8")
+    assert "def _jpeg_bytes_dimensions" not in derivative_source
+    assert "jpeg_bytes_dimensions" in derivative_source
+
+
+def test_generic_jpeg_artifacts_do_not_depend_on_matrix_derivative_types() -> None:
+    jpeg_source = (ROOT / "parking_spot_monitor/jpeg_artifacts.py").read_text(encoding="utf-8")
+    assert "MatrixUploadDerivative" not in jpeg_source
+    assert "matrix_snapshots" not in jpeg_source
+    derivative_source = (ROOT / "parking_spot_monitor/matrix_upload_derivatives.py").read_text(encoding="utf-8")
+    assert "parking_spot_monitor.matrix_snapshots" not in derivative_source
+    assert "_matrix_snapshot_upload" not in derivative_source
+
+
+def test_canonical_jpeg_publication_never_uses_mutable_hardlinks() -> None:
+    source = (ROOT / "parking_spot_monitor/jpeg_artifacts.py").read_text(encoding="utf-8")
+
+    assert '"hardlink"' not in source
+    assert "os.link(" not in source
+
+
+def test_matrix_snapshot_artifact_ownership_is_layered() -> None:
+    storage_imports = _imported_module_names("parking_spot_monitor/matrix_snapshot_storage.py")
+    derivative_imports = _imported_module_names("parking_spot_monitor/matrix_upload_derivatives.py")
+    snapshot_imports = _imported_module_names("parking_spot_monitor/matrix_snapshots.py")
+    publication_imports = _imported_module_names("parking_spot_monitor/matrix_retained_publication.py")
+
+    assert "parking_spot_monitor.matrix_snapshots" not in storage_imports
+    assert "parking_spot_monitor.matrix_upload_derivatives" not in storage_imports
+    assert "os" not in derivative_imports
+    assert "parking_spot_monitor.matrix_snapshot_storage" in derivative_imports
+    assert "parking_spot_monitor.matrix_snapshot_storage" in snapshot_imports
+    assert "parking_spot_monitor.matrix_snapshot_storage" not in publication_imports
+    assert "parking_spot_monitor.matrix_retained_publication" in storage_imports
+    assert "parking_spot_monitor.matrix_snapshot_naming" in snapshot_imports
 
 
 def test_runtime_resource_policy_is_small_and_has_no_runtime_side_effect_dependencies() -> None:
@@ -251,7 +349,12 @@ def test_matrix_commands_keep_parse_data_separate_from_application() -> None:
         "parse_applied_matrix_command",
         "parse_matrix_command",
     }
-    assert command_runtime_imports <= {"MatrixCommandArchive", "MatrixCommandRuntime", "MatrixFeedbackLabeler"}
+    assert command_runtime_imports <= {
+        "MatrixCommandArchive",
+        "MatrixCommandRuntime",
+        "MatrixFeedbackLabeler",
+        "WhoSnapshotProvider",
+    }
     assert "_parse_applied_matrix_command" not in command_functions
     assert "MATRIX_COMMAND_SPECS" not in command_strings
     assert "render" not in _function_arg_names("parking_spot_monitor/matrix_command_catalog.py", "parse_applied_matrix_command")
@@ -314,27 +417,105 @@ def test_vehicle_history_module_is_a_small_compatibility_shim() -> None:
 
 
 def test_runtime_modules_stay_decomposed() -> None:
-    assert _line_count("parking_spot_monitor/__main__.py") <= 430
+    assert _line_count("parking_spot_monitor/__main__.py") <= 460
     module_caps = {
-        "parking_spot_monitor/capture_loop.py": 280,
+        "parking_spot_monitor/capture_loop.py": 290,
         "parking_spot_monitor/runtime_commands.py": 120,
+        "parking_spot_monitor/runtime_command_worker.py": 190,
+        "parking_spot_monitor/runtime_command_results.py": 150,
+        "parking_spot_monitor/decision_memory_reconciliation.py": 80,
+        "parking_spot_monitor/decision_memory_runtime.py": 60,
+        "parking_spot_monitor/decision_memory_store.py": 240,
         "parking_spot_monitor/runtime_decision_memory.py": 240,
         "parking_spot_monitor/runtime_detection.py": 250,
+        # Detector adaptation stays a small construction-time boundary.
+        "parking_spot_monitor/detector_adapter.py": 180,
+        "parking_spot_monitor/runtime_detection_support.py": 110,
         "parking_spot_monitor/runtime_frame.py": 90,
         "parking_spot_monitor/runtime_frame_outcome.py": 90,
         "parking_spot_monitor/runtime_frame_plan.py": 160,
         "parking_spot_monitor/runtime_health.py": 290,
+        "parking_spot_monitor/runtime_health_reporting.py": 100,
         "parking_spot_monitor/runtime_lifecycle.py": 150,
         "parking_spot_monitor/runtime_loop_resources.py": 260,
         "parking_spot_monitor/runtime_overlay.py": 90,
         "parking_spot_monitor/runtime_presence.py": 150,
+        "parking_spot_monitor/runtime_reconnect.py": 70,
+        "parking_spot_monitor/runtime_log_aggregation.py": 120,
+        "parking_spot_monitor/pending_occupied_alerts.py": 120,
         "parking_spot_monitor/runtime_state_update.py": 180,
         "parking_spot_monitor/runtime_stream_escalation.py": 170,
+        "parking_spot_monitor/runtime_transition_latency.py": 180,
         "parking_spot_monitor/runtime_vehicle_events.py": 500,
     }
     for path, max_lines in module_caps.items():
         assert (ROOT / path).exists()
         assert _line_count(path) <= max_lines
+
+    resource_functions = _function_names(
+        "parking_spot_monitor/runtime_loop_resources.py"
+    )
+    assert "loop_health_writer" not in resource_functions
+    assert "write_current_loop_health" not in resource_functions
+
+    retired_module = ROOT / "parking_spot_monitor/runtime_detector_capabilities.py"
+    assert not retired_module.exists()
+    for source in (ROOT / "parking_spot_monitor").glob("*.py"):
+        assert "runtime_detector_capabilities" not in source.read_text(encoding="utf-8")
+
+
+def test_runtime_matrix_boundaries_use_narrow_protocols() -> None:
+    dispatch_classes = _class_names("parking_spot_monitor/matrix_dispatch.py")
+    command_classes = _class_names("parking_spot_monitor/runtime_commands.py")
+
+    assert "RuntimeMatrixDelivery" in dispatch_classes
+    assert "RuntimeMatrixCommandService" in command_classes
+    assert _function_arg_annotation_mentions(
+        "parking_spot_monitor/matrix_dispatch.py",
+        "dispatch_matrix_event",
+        "matrix_delivery",
+        "RuntimeMatrixDelivery",
+    )
+    assert _function_arg_annotation_mentions(
+        "parking_spot_monitor/runtime_state_update.py",
+        "_update_runtime_state_for_frame",
+        "matrix_delivery",
+        "RuntimeMatrixDelivery",
+    )
+    assert _function_arg_annotation_mentions(
+        "parking_spot_monitor/runtime_commands.py",
+        "_poll_matrix_commands_once",
+        "matrix_command_service",
+        "RuntimeMatrixCommandService",
+    )
+
+
+def test_promoted_runtime_helpers_are_imported_publicly() -> None:
+    loop_resource_overlay_imports = _imported_names(
+        "parking_spot_monitor/runtime_loop_resources.py",
+        "parking_spot_monitor.runtime_overlay",
+    )
+    loop_resource_presence_imports = _imported_names(
+        "parking_spot_monitor/runtime_loop_resources.py",
+        "parking_spot_monitor.runtime_presence",
+    )
+    frame_plan_presence_imports = _imported_names(
+        "parking_spot_monitor/runtime_frame_plan.py",
+        "parking_spot_monitor.runtime_presence",
+    )
+    main_overlay_imports = _imported_names(
+        "parking_spot_monitor/__main__.py",
+        "parking_spot_monitor.runtime_overlay",
+    )
+
+    assert "write_overlay_for_capture" in loop_resource_overlay_imports
+    assert "_write_overlay_for_capture" not in loop_resource_overlay_imports
+    assert "presence_by_spot" in loop_resource_presence_imports
+    assert "_presence_by_spot" not in loop_resource_presence_imports
+    assert "presence_by_spot" in frame_plan_presence_imports
+    assert "_presence_by_spot" not in frame_plan_presence_imports
+    assert "write_overlay_for_capture" in main_overlay_imports
+    assert "_write_overlay_for_capture" not in main_overlay_imports
 
 
 def test_runtime_stream_escalation_stays_pure_orchestration() -> None:
@@ -379,7 +560,9 @@ def test_stream_profile_identity_is_not_stored_in_raw_config_model() -> None:
 
 def test_matrix_command_history_changes_are_not_inferred_from_action_names() -> None:
     command_source = (ROOT / "parking_spot_monitor/matrix_commands.py").read_text(encoding="utf-8")
-    startup_source = (ROOT / "tests/test_startup.py").read_text(encoding="utf-8")
+    startup_source = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted((ROOT / "tests").glob("test_startup_*.py"))
+    )
     storage_source = (ROOT / "parking_spot_monitor/vehicle_history_storage.py").read_text(encoding="utf-8")
 
     assert "_HISTORY_MUTATING_ACTIONS" not in command_source
@@ -567,8 +750,8 @@ def test_operator_confidence_groups_memory_records_once() -> None:
 def test_matrix_dispatch_send_paths_do_not_copy_event_mappings() -> None:
     lambda_targets = _lambda_call_targets("parking_spot_monitor/matrix_dispatch.py")
 
-    assert {"send_lifecycle_notice", "send_owner_vehicle_quiet_window_alert", "send_quiet_window_notice"} <= lambda_targets
-    assert {"send_occupied_spot_alert", "send_open_spot_alert"} <= lambda_targets
+    assert {"enqueue_lifecycle_notice", "enqueue_text_notice"} <= lambda_targets
+    assert {"enqueue_occupied_spot_alert", "enqueue_open_spot_alert"} <= lambda_targets
     assert not _lambda_calls_function("parking_spot_monitor/matrix_dispatch.py", "dict")
 
 

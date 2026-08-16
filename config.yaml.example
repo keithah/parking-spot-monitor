@@ -2,7 +2,11 @@ stream:
   rtsp_url_env: RTSP_URL
   frame_width: 1458
   frame_height: 806
+  # Conservative compatible default; production overrides belong in deployment docs.
+  capture_timeout_seconds: 15
   reconnect_seconds: 5
+  reconnect_max_seconds: 60
+  reconnect_jitter_ratio: 0.2
   escalation_profile: high_resolution
   escalation_min_confidence: 0.75
   escalation_verification_seconds: 600
@@ -31,7 +35,9 @@ spots:
       - [960, 250]
 
 detection:
-  model: yolov8n.pt
+  # OpenVINO IR XML with sibling yolov8n.bin in the read-only /models mount.
+  model: /models/yolov8n_openvino_model/yolov8n.xml
+  openvino_device: intel:gpu
   confidence_threshold: 0.35
   inference_image_size: 1280
   spot_crop_inference: false
@@ -52,6 +58,7 @@ detection:
 
 occupancy:
   iou_threshold: 0.2
+  # Conservative compatible transition thresholds.
   confirm_frames: 3
   release_frames: 3
 
@@ -63,9 +70,18 @@ matrix:
   command_prefix: "!parking"
   # Empty means inbound correction mutation commands are disabled/reject-all by default.
   command_authorized_senders: []
+  command_poll_interval_seconds: 60
+  command_failure_cooldown_seconds: 60
+  command_failure_max_cooldown_seconds: 900
+  command_request_timeout_seconds: 2
+  command_retry_attempts: 1
   timeout_seconds: 10
   retry_attempts: 3
   retry_backoff_seconds: 1
+  retry_jitter_ratio: 0.2
+  outbox_retry_interval_seconds: 60
+  outbox_retry_max_seconds: 900
+  unauthorized_reply_cooldown_seconds: 300
 
 quiet_windows:
   - name: street_sweeping
@@ -86,8 +102,13 @@ runtime:
   health_file: health.json
   log_level: INFO
   startup_timeout_seconds: 30
+  # Conservative compatible cadence; an omitted occupied interval follows active.
   frame_interval_seconds: 30
+  occupied_frame_interval_seconds: 30
   adaptive_polling_enabled: true
   stable_frame_interval_seconds: 60
   stable_settle_frames: 3
   debug_overlay_interval_seconds: 60
+  log_summary_interval_seconds: 900
+  decision_memory_checkpoint_interval_seconds: 300
+  decision_memory_checkpoint_max_pending_records: 50

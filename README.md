@@ -10,9 +10,21 @@ For a fresh host, upgrades, rollback, backups, and live resource checks, use [Do
 
 The service is intentionally split into focused runtime modules. The package entrypoint loads config, builds shared services, and delegates capture-loop work to runtime helpers for command polling, outbox draining, frame capture, detection, overlay generation, state updates, vehicle-history events, health writes, lifecycle notices, and Matrix dispatch. This keeps startup wiring separate from per-frame work and makes frame-loop behavior easier to test.
 
-Matrix delivery has two paths. Open-spot alerts created by the runtime frame loop are persisted to the local Matrix outbox before Matrix network I/O and are drained at startup and at the beginning of later capture-loop iterations. Occupied-spot alerts, quiet-window notices, owner-vehicle quiet-window alerts, lifecycle notices, and live-proof messages remain direct Matrix delivery paths. The outbox contract is documented in [`docs/outbox.md`](docs/outbox.md).
+Matrix delivery has outbox-backed and direct paths. Runtime-generated open-spot and occupied-spot alerts are persisted to the local Matrix outbox before Matrix network I/O and are drained by the delivery worker. A confirmed occupied base alert is assembled independently of vehicle-history and profile enrichment. Retained-snapshot preparation and outbox enqueue perform no Matrix network I/O; a recognized occupied snapshot-preparation failure is durably persisted as a text-only outbox record under the same event ID. When a full snapshot record drains, the delivery worker sends text before the upload and image phases. Explicit live-proof operations remain a direct Matrix path. The outbox contract is documented in [`docs/outbox.md`](docs/outbox.md).
 
-The Docker build has two targets. `runtime-base` installs the shared runtime dependencies used by config validation, operator helpers, and non-detector tooling. `runtime-detector` extends that image with `requirements-detector.txt`, including pinned Ultralytics detector dependencies, and is the default final image for the live monitor. Use the base target when you need a smaller image that will not run YOLO inference; use the default detector image for normal camera monitoring.
+The Docker build has three responsibility-focused stages. `python-base` installs the lean `requirements-runtime.lock`, `capture-base` adds FFmpeg and Intel media/OpenCL drivers, and `runtime-app` copies and precompiles the application. `runtime-app` is the complete live-monitor image and uses OpenVINO Runtime directly; it does not contain Torch, TorchVision, or Ultralytics.
+
+## Resource, durability, and shutdown behavior
+
+The tracked Docker Compose service is the complete deployment: one container owns capture, the shared lazy detector, occupancy decisions, Matrix command fetching and delivery, durable local state, health reporting, and artifact retention. Operator configuration, secrets, model weights, and `/data` remain host-owned bind mounts. The container uses `init: true`, receives `SIGTERM`, and has a two-minute stop grace period so waits are interrupted, cleanup runs, and the shutdown lifecycle notice is durably queued before exit.
+
+Resource-sensitive work is deliberately paced and bounded. RTSP reconnects use capped exponential backoff with jitter. Matrix command reads run in one capacity-one background worker with a short request policy, while cursor writes, archive changes, detector calls, and replies remain on the capture thread. Routine per-frame diagnostics are DEBUG; INFO receives a bounded aggregate summary every 900 seconds by default. Matrix outbox retry eligibility and due times survive restart, and each successful delivery phase still publishes one complete schema-version-1 outbox document so text/upload/image restart semantics remain intact.
+
+Operator decision memory has a service-scoped bounded store. Transitions, alerts, command outcomes, feedback/corrections, and lifecycle records request an immediate flush. Routine diagnostics trigger a checkpoint after 300 seconds or when the pending count reaches 50 by default. Those are checkpoint triggers under successful persistence, not a hard crash-loss ceiling: a failed publication remains dirty and a multi-record batch can cross the count boundary. Vehicle-history profile summaries reuse their already-loaded effective records, while the existing streamed revision/TTL health cache remains authoritative; no archive index or second durable cache was added.
+
+Vehicle-history full-frame evidence is one independently owned canonical JPEG created by copy-on-write reflink when available or an exact bounded copy otherwise; the source is never hardlinked. Matrix and operator image paths share the bounded decoder, and Matrix retries reuse a validated persisted upload derivative. Interrupted owned-artifact cleanup is indexed and recovered from application-owned directories. Keep those directories single-writer and do not manually remove hidden disposal manifests.
+
+Production runs an explicit mounted OpenVINO IR (`.xml` plus sibling `.bin`) on the configured Intel GPU device, with a one-way fallback to OpenVINO CPU only for device failures. The IR input dimensions are the runtime contract; `detection.inference_image_size`, when configured, must match them. See [Docker deployment and operations](docs/deployment.md) for timing controls, backup, upgrade, observation, and rollback.
 
 ## Local configuration
 
@@ -27,6 +39,8 @@ The copied `config.yaml` is ignored by Git and operator-owned. Runtime code does
 - `RTSP_URL`
 - `RTSP_URL_4K`
 - `MATRIX_ACCESS_TOKEN`
+
+The tracked example intentionally keeps the compatible, conservative settings: the capture timeout is `15` seconds, active and explicit occupied cadence are `30` seconds, stable cadence is `60` seconds, and confirmation and release thresholds are `3` frames. If `runtime.occupied_frame_interval_seconds` is omitted, occupied cadence follows the active cadence rather than selecting a new implicit rate. Production operators who need the reviewed 8/8/12 cadence, four-second decoder timeout, and 2/2 transition thresholds should follow the [low-latency production profile](docs/deployment.md#low-latency-production-profile); those overrides do not belong in `config.yaml.example`.
 
 Runtime artifact paths are anchored by the effective `--data-dir` value. Keep `storage.snapshots_dir` and `runtime.health_file` relative to the effective `--data-dir` unless you intentionally want an absolute operator override:
 
@@ -109,7 +123,7 @@ ls -l data/latest.jpg data/debug_latest.jpg
 
 - `stream` / camera: `rtsp_url_env` names the primary camera URL environment variable, `frame_width` and `frame_height` define the coordinate system for polygons, and `reconnect_seconds` controls capture retry backoff after capture failures. The production profile convention is `RTSP_URL` for the 720p primary stream and `RTSP_URL_4K` for high-resolution retry when primary evidence is weak. `escalation_profile` selects the configured non-primary profile used for authoritative retries; omit it to disable stream escalation. `escalation_min_confidence` controls when an accepted primary detection is considered too weak to trust without retrying. The runtime also retries the high-resolution profile before an occupied spot would release to empty from missing primary evidence. `escalation_verification_seconds` controls periodic high-resolution verification after stable settling; `0` disables periodic verification but not transition-driven escalation.
 - `spots`: each configured spot has a human-readable `name` and a polygon. Tune these polygons to cover only the street parking regions being monitored; exclude driveway cars or unrelated curb areas by moving polygon points, not by adding Python logic.
-- `detection`: `model` selects the local YOLO model name/path, `confidence_threshold` is the shared minimum detector confidence, `inference_image_size` sets the Ultralytics YOLO `imgsz` used for prediction, `spot_crop_inference` optionally runs additional YOLO passes on configured spot crops, `spot_crop_margin_px` controls the crop padding, `open_suppression_min_confidence` keeps lower-confidence detector output available for false-open suppression, `open_suppression_classes` lists class names that may suppress open alerts when they overlap a spot, `min_bbox_area_px` filters tiny detections, `min_polygon_overlap_ratio` requires overlap with a configured spot polygon, and `vehicle_classes` lists accepted vehicle class names. These thresholds are shared across configured spots.
+- `detection`: `model` selects the mounted OpenVINO `.xml` IR (with a sibling `.bin`), `openvino_device` selects the requested OpenVINO device (normally `intel:gpu`), `confidence_threshold` is the shared minimum detector confidence, and `inference_image_size`, when set, must equal the static IR input size. `spot_crop_inference` optionally runs additional passes on configured spot crops; the remaining geometry and class controls apply to all configured spots.
 - `occupancy`: `iou_threshold`, `confirm_frames`, and `release_frames` debounce detector output into stable occupied/empty state. These are shared occupancy controls, not spot-specific schema. Weak in-spot evidence can suppress open alerts without confirming a new occupied state; this uses `detection.open_suppression_min_confidence` and `detection.open_suppression_classes` so visible low-confidence vehicles do not become false open alerts.
 - `matrix`: `homeserver`, `room_id`, and related routing fields define delivery targets; `access_token_env` must remain the environment variable name `MATRIX_ACCESS_TOKEN`, not a token value.
 - `quiet_windows`: configured quiet periods such as street sweeping suppress open-spot alerts while still emitting diagnostic quiet-window events.
@@ -181,7 +195,7 @@ The Compose service is named `parking-spot-monitor`. It builds the local Dockerf
 
 ```sh
 docker build -t parking-spot-monitor:test .
-docker build --target runtime-base -t parking-spot-monitor:base .
+docker build --target runtime-app -t parking-spot-monitor:app .
 docker compose config --no-interpolate
 ```
 
@@ -191,9 +205,9 @@ Use `docker compose config --no-interpolate` for structure-only inspection becau
 - Runtime command: `python -m parking_spot_monitor --config /config/config.yaml --data-dir /data`.
 - Config mount: `./config.yaml:/config/config.yaml:ro`.
 - Data mount: `./data:/data`.
+- Model mount: `${MODEL_DIR:-./models}:/models:ro`; its default expansion is `./models:/models:ro`.
 - Environment names passed through by name: `RTSP_URL`, `RTSP_URL_4K`, and `MATRIX_ACCESS_TOKEN`.
 - No `env_file` contract in `docker-compose.yml`.
-- Optional model mount shown as a commented example: `./models:/models:ro`.
 
 ### 4. Launch, inspect, restart, and stop the service
 
@@ -782,7 +796,7 @@ The structured JSON-line output should include capture attempt/write events, sel
 
 ## Vehicle-history retention, export, and prune
 
-Vehicle-history sessions, profile metadata, correction events, and archive-owned occupied JPEG artifacts are retained indefinitely under the effective data directory at `vehicle-history/`. Matrix alert snapshot retention remains separate: `storage.snapshot_retention_count` bounds event-delivery snapshots in `snapshots/`, but it does not prune vehicle-history records or archive-owned occupied images.
+Vehicle-history sessions, profile metadata, and archive-owned occupied JPEG artifacts are retained indefinitely under the effective data directory at `vehicle-history/`. The correction ledger is resource-bounded: replay admits at most 10,000 valid events, 200 invalid lines, and 16 MiB, and append attempts compact away invalid input after 12 MiB before rejecting safely at a hard bound. Matrix alert snapshot retention remains separate: `storage.snapshot_retention_count` bounds event-delivery snapshots in `snapshots/`, but it does not prune vehicle-history records or archive-owned occupied images.
 
 Inspect `health.json` or `VehicleHistoryArchive.health_snapshot()` for operator-visible archive signals before opening files. The vehicle-history health fields include `retention_policy: "indefinite"`, `management_capabilities: ["export", "prune"]`, archive file/byte counts, oldest retained session timestamp, missing occupied-image reference count, and sanitized `last_maintenance_metadata` from the latest export/prune manifest.
 
@@ -810,30 +824,26 @@ python -m parking_spot_monitor.vehicle_history_cli \
 
 Use `--older-than ISO_TIMESTAMP` when you need an explicit cutoff instead of a relative day count. Prune only considers closed sessions whose close timestamp is older than the cutoff. It never deletes active sessions, and it skips image files still referenced by active or retained sessions; missing image references are counted as safe metadata gaps. Invalid cutoffs, missing required arguments, and unwritable export outputs exit non-zero without applying prune.
 
-## Local YOLO detection and Model storage policy
+## OpenVINO detection and model storage policy
 
-The detector dependency set pins Ultralytics and CPU-only PyTorch wheels so the local detector can load YOLO nano from the configured `detection.model` value, for example `yolov8n.pt`, without surprise detector-image dependency drift or GPU wheel downloads. Docker uses `requirements-detector.txt`; local editable installs should use the PyTorch CPU wheel index too, for example `pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[detector]'`. The Dockerfile has a digest-pinned `runtime-base` target with only the shared runtime dependencies and a `runtime-detector` target that adds the detector requirements; the default final image is `runtime-detector` for the live monitor, while tooling that only needs config parsing or operator helpers can build `--target runtime-base`. `detection.model` accepts local model names and local POSIX paths only: use package/Ultralytics names such as `yolov8n.pt`, repo-relative operator paths such as `models/custom-detector.pt`, or mounted Docker paths such as `/models/yolov8n.pt`. Config validation rejects URL-like values (`https://...`, `s3://...`) and path traversal (`../...` or `/models/../...`) before runtime so model configuration failures are clear and do not leak secrets.
-
-First-run Ultralytics downloads are allowed for local names such as `yolov8n.pt`, but they can block startup and require network access. For predictable Docker startup, pre-stage the model file on the host and set `detection.model: /models/yolov8n.pt`, then uncomment the optional read-only Compose mount:
+The live image pins OpenVINO Runtime and Intel OpenCL support, and loads the configured IR directly. Store the trusted `.xml` and `.bin` pair together under `${MODEL_DIR:-./models}` and configure, for example, `detection.model: /models/yolov8n_openvino_model/yolov8n.xml`. Verify the pair against the artifact source’s published checksum before deployment. Compose enables the read-only mount by default:
 
 ```yaml
 volumes:
-  - ./models:/models:ro
+  - ${MODEL_DIR:-./models}:/models:ro
 ```
 
-A missing mounted model is treated as a detector/model-load runtime failure, not as a secret-bearing config error. Detector failure diagnostics are intentionally safe for JSON-line logs: they include the phase, model path, frame path when applicable, error type, and a sanitized message only. They must not include RTSP URLs, Matrix tokens, image payload bytes, full FFmpeg argv, or traceback spam.
-
-The detector adapter imports Ultralytics lazily when the model object is constructed, reuses that single model for subsequent frame predictions, passes the configured `detection.inference_image_size` as Ultralytics `imgsz` when set, and normalizes model output into detector-neutral vehicle records before the spot filtering rules run. When `detection.spot_crop_inference` is enabled, the runtime also crops each configured spot with `detection.spot_crop_margin_px` padding, runs the same detector on those crops, translates crop-relative boxes back into full-frame coordinates, and sends the merged detections through the same spot geometry filter. Unit tests use fake YOLO result objects, so normal test runs do not download weights or run real inference. They prove deterministic class, confidence, area, centroid, overlap, adapter, and failure-path behavior without network access. Live camera accuracy proof remains operator evidence collected through the live-proof commands; the earlier detection.model allowlisting item is now implemented, while model-threshold tuning and non-root container hardening remain future hardening work after M001 (previously deferred to S07).
+Run the documented container `--validate-config` command before deployment. The configured XML and paired BIN must exist before startup. The direct OpenVINO adapter compiles one model lazily, reuses it for frames and crop inference, and normalizes output into detector-neutral records before spot filtering. `detector-openvino-active` is emitted only after the first successful requested-device prediction; `detector-openvino-fallback` records a sanitized device failure and the active CPU device. Diagnostics never include RTSP URLs, Matrix tokens, image bytes, full FFmpeg argv, or tracebacks.
 
 Build and inspect the Docker runtime contract. If your shell has real live secrets loaded, do not paste rendered Compose output into logs or tickets; use `docker compose config --no-interpolate` for structure-only inspection or scan the output for forbidden secret patterns.
 
 ```sh
 docker build -t parking-spot-monitor:test .
-docker build --target runtime-base -t parking-spot-monitor:base .
+docker build --target runtime-app -t parking-spot-monitor:app .
 docker compose config --no-interpolate
 ```
 
-Run the Compose default as the real capture runtime against a mounted operator config and data directory. The service definition intentionally does not bake secret env values into `docker-compose.yml`; provide them from the shell or service manager at runtime. Include `--build` when deploying code or dependency changes so the `runtime-detector` image is refreshed.
+Run the Compose default as the real capture runtime against a mounted operator config and data directory. The service definition intentionally does not bake secret env values into `docker-compose.yml`; provide them from the shell or service manager at runtime. Include `--build` when deploying code or dependency changes so the `runtime-app` image is refreshed.
 
 ```sh
 mkdir -p data
@@ -877,7 +887,7 @@ M001 keeps the container running as root to avoid ambiguous host bind-mount owne
 Use this final local verification contract for Docker/operator changes:
 
 ```sh
-python -m pytest tests/test_config.py tests/test_docker_contract.py -q
+python -m pytest tests/test_config_*.py tests/test_docker_contract.py -q
 python -m pytest -q
 docker build -t parking-spot-monitor:test .
 docker compose config --no-interpolate
